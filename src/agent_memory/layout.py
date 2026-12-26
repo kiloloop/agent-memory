@@ -32,6 +32,8 @@ PROJECTS_DIR = "projects"
 #: Local setup receipts, one per runtime and repository. Not a tier: the allowlist
 #: never selects it, so it stays on the machine that wrote it.
 SETUP_DIR = "setup"
+#: The home's writer lock (:mod:`agent_memory.locking`). Local as well: the allowlist never selects it.
+LOCK_FILE = ".agent-memory.lock"
 WILDCARD = "*"
 
 #: Top-level directories that must never sync, listed after every allow rule so

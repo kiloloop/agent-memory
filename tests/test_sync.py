@@ -1068,7 +1068,10 @@ def test_only_identical_untracked_add_becomes_up_to_date(tmp_path: Path, verb) -
 
 
 @pytest.mark.parametrize("verb", [sync.pull, sync.push])
-@pytest.mark.parametrize("path", ["org-memory/recent.md", "org-memory/same path.md"])
+# What the note merge leaves alone: immutable records, the archive, and anything but Markdown.
+@pytest.mark.parametrize(
+    "path", ["org-memory/events/same path.md", "projects/demo/memory/archive/old.md", "org-memory/table.csv"]
+)
 def test_conflict_aborts_and_retains_local_commit(tmp_path: Path, verb, path: str) -> None:
     remote, seed = _create_remote(tmp_path)
     home = tmp_path / "home"
@@ -1240,8 +1243,8 @@ def test_rebase_timeout_aborts_or_names_recovery_failure(tmp_path: Path, verb, a
     remote, seed = _create_remote(tmp_path)
     home = tmp_path / "home"
     sync.clone(home, str(remote))
-    _commit_and_push(seed, "org-memory/recent.md", "upstream\n")
-    _write(home / "org-memory/recent.md", "local\n")
+    _commit_and_push(seed, "org-memory/table.csv", "upstream\n")
+    _write(home / "org-memory/table.csv", "local\n")
     before = _git("rev-parse", "HEAD", cwd=home)
 
     def runner(args, *, cwd, timeout=None):
@@ -1262,12 +1265,12 @@ def test_rebase_timeout_aborts_or_names_recovery_failure(tmp_path: Path, verb, a
         assert (home / ".git/rebase-merge").exists()
     else:
         assert outcome.status == "pull_timed_out"
-        assert "org-memory/recent.md" in outcome.lines[-1]
+        assert "org-memory/table.csv" in outcome.lines[-1]
         assert _git("rev-parse", "HEAD^", cwd=home) == before
-        assert (home / "org-memory/recent.md").read_text() == "local\n"
+        assert (home / "org-memory/table.csv").read_text() == "local\n"
         assert _git("status", "--porcelain", cwd=home) == ""
         assert not (home / ".git/rebase-merge").exists()
-    assert _git("--git-dir", str(remote), "show", "main:org-memory/recent.md", cwd=tmp_path) == "upstream"
+    assert _git("--git-dir", str(remote), "show", "main:org-memory/table.csv", cwd=tmp_path) == "upstream"
 
 
 @pytest.mark.parametrize("verb", [sync.pull, sync.push])

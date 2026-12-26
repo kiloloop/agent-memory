@@ -87,16 +87,34 @@ rebase local commits onto upstream when behind, then push. Anything else
 staged stays staged and uncommitted. If unrelated changes remain when an
 update is needed, the command reports the paths and stops without stashing
 them, except untracked files the incoming commits do not touch: those stay
-in place through the update and are named. A rebase conflict aborts, names the conflicting paths, and retains the
-local commit; differing same-path additions are never automatically resolved.
+in place through the update and are named.
+
+When two machines changed the same Markdown note (the org files and the files
+under a project's `memory/`, `archive/` excepted), the rebase merges it: a line
+either side added is kept, a line either side removed is gone, and new decisions
+stay under their own date, newest first. When both rewrote the same line, both
+versions are kept, upstream's first. When the two machines' changes touch, other
+than two additions, the output names the file for the coordinator, or whoever
+curates that memory, to consolidate. The merge only
+combines lines; it never chooses between them. Events, debriefs, archived files and anything that is not
+Markdown are never merged: a conflict there aborts the rebase, names the
+paths, and retains the local commit. When another machine pushes first, the
+verb updates and pushes again for up to about 15 seconds; after that the commit
+stays local for the next sync.
 Identical additions already upstream need no duplicate commit after rebase.
 Local merge commits require manual integration so their resolutions cannot
 be lost. An existing Git operation must be finished before either verb can run.
-One `pull` or `push` syncs a home at a time: a second waits up to two minutes
+One `pull` or `push` syncs a home at a time: a second waits up to two and a half minutes
 for the first to finish, and neither aborts a rebase it did not start.
 
 A plain `pull` updates a clean home and reports any commits still ahead;
-a dirty home requires `--agent NAME`. `startup --pull` supplies its runtime
+`pull --agent NAME` delivers them, and a dirty home requires it. Before
+`pull --agent` or `startup --pull` delivers, every unpushed commit is checked:
+if any adds or changes a path outside the allowlist, even one removed again
+later, all of them stay local and the paths are named. Only the checked branch
+goes, and only to the upstream it follows; if git is set to push it elsewhere,
+the commits stay local. `push` does neither check and follows git's
+configuration. `startup --pull` supplies its runtime
 name as the agent, so SessionStart can also resolve dirty, behind homes.
 It leaves out a debrief or event that names another agent as its author
 ([startup](#startup)).
@@ -177,9 +195,13 @@ different home lends no project, and says so in the warnings.
 [--why TEXT] [--source REF] [--agent NAME]` appends one decision to the
 project's `decision_log.md`, newest first under today's UTC date heading, with
 its provenance (the agent, the UTC time, the source); it touches no other
-file, never writes through a symlink (a linked directory or file below the
+memory file, never writes through a symlink (a linked directory or file below the
 home is refused, not followed), replaces the file atomically keeping its
-mode, and `--dry-run` composes the entry and writes nothing. `recall` prints the files
+mode, and `--dry-run` composes the entry and writes nothing. Captures running at
+once take turns on a lock file in the home (`.agent-memory.lock`, never
+synced), which a sync also holds while it updates files, so each one that
+reports success is kept; one that cannot get the lock within 90 seconds fails
+and writes nothing. A file edited by hand is not covered by the lock. `recall` prints the files
 the startup manifest lists, in its order, with their content: the bounded
 read at session start, cut at a character budget (`--max-chars`, default
 8000) with a notice, and `archive/`, `events/` and `debriefs/` are never

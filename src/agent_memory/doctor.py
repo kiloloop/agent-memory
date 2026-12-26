@@ -31,7 +31,7 @@ import os
 import re
 import shutil
 import stat
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -478,8 +478,41 @@ def _memory_sync(
         cat.add("working-tree", Severity.warn, f"memory git state check failed: {exc}")
         state = None
 
+    try:
+        in_progress = sync.operation_in_progress(home, runner)
+    except sync.SyncError as exc:
+        cat.add("sync-operation", Severity.warn, f"git operation check failed: {exc}")
+    else:
+        if in_progress:
+            cat.add(
+                "sync-operation",
+                Severity.error,
+                "a git rebase, merge, cherry-pick or revert is unfinished; memory sync refuses to run until it ends",
+                "Finish or abort it with git in the home",
+            )
+
+    excluded: List[str] = []
     if state is not None:
         _add_working_tree(cat, home, runner, state)
+        blocking = sync.update_blockers(home, state, runner) if state.behind else []
+        if blocking:
+            cat.add(
+                "sync-blocked",
+                Severity.error,
+                f"{len(blocking)} change(s) outside the memory allowlist stop memory sync from updating: "
+                f"{_summarize(blocking)}",
+                "Stash or remove them; never commit them to the memory repository",
+            )
+        if state.has_upstream and state.ahead:
+            excluded = sync.outgoing_excluded(home, state, runner) or []
+        if excluded:
+            cat.add(
+                "outgoing-allowlist",
+                Severity.error,
+                f"unpushed commits carry {len(excluded)} path(s) outside the memory allowlist, so session start "
+                f"keeps them local: {_summarize(excluded)}",
+                "Take them out of those commits; `agent-memory push` would publish them",
+            )
 
         text = f"sync state — {sync_state_text(state)}"
         if not state.has_remote:
@@ -496,7 +529,12 @@ def _memory_sync(
             if not state.has_upstream:
                 cat.add("sync-state", Severity.warn, text, "Run: git -C <home> push -u <remote> <branch>")
             elif state.diverged:
-                cat.add("sync-state", Severity.warn, text, "Resolve manually; agent-memory never merges memory")
+                cat.add(
+                    "sync-state",
+                    Severity.error,
+                    text,
+                    "Run: agent-memory push --agent <name>; if it reports a conflict, reconcile the paths it names",
+                )
             elif state.behind:
                 cat.add("sync-state", Severity.warn, text, "Run: agent-memory pull")
             elif state.ahead:
@@ -561,6 +599,14 @@ def _memory_sync(
         )
     else:
         cat.add("memory-overlays", Severity.ok, f"memory .gitignore overlays — {len(overlays)} safe")
+
+    if excluded:
+        # The outgoing row says why; no other row may send the reader into publishing those paths.
+        cat.results = [
+            replace(row, fix_hint="First take the excluded paths out of the unpushed commits")
+            if "agent-memory push" in row.fix_hint and row.name != "outgoing-allowlist" else row
+            for row in cat.results
+        ]
 
     fetched = state is not None and state.has_remote
     return cat, prerequisites.assess(git, configured=True, state=state, fetched=fetched)

@@ -1,19 +1,41 @@
 # agent-memory
 
-Cross-session memory for coding agents — plain files, git-native, no server.
+Shared memory for Claude Code and Codex, across sessions, projects and machines.
 
-## Why
+Claude Code and Codex don't read each other's notes. agent-memory gives them one
+folder of Markdown files, outside your repositories, that both read when a
+session starts and add to as you decide things. You own the folder. There is no
+database, server or account.
 
-Agents start sessions blank. Keep facts, decisions, and unfinished work in
-Markdown you can read and edit.
+![One note reaching three groups of readers. Between agents: Codex and Claude Code. Between projects: api, web and docs. Between machines: a laptop, a desktop and a cloud VM, through your private git repository.](https://raw.githubusercontent.com/kiloloop/agent-memory/main/docs/images/one-folder-three-ways.gif)
 
-Memory travels **between agents** via project files, **between projects** via
-org rules, and **between machines** via optional git sync. Claude Code and Codex
-share the store. No database, daemon, server, or runtime Python dependencies.
+- **Between agents.** What Codex saves today, Claude Code reads in its next
+  session. It works the other way too.
+- **Between projects.** Both agents read the rules in `org-memory/` in every
+  project.
+- **Between machines.** Turn on git sync, and each new session sends the notes
+  waiting on its machine and fetches the rest. Run `agent-memory push` before you
+  switch machines.
+
+[Website](https://kiloloop.com/agent-memory/) ·
+[Guide: share memory between Claude Code and Codex](https://kiloloop.com/agent-memory/claude-code-and-codex/) ·
+[Command reference](https://github.com/kiloloop/agent-memory/blob/main/docs/commands.md) ·
+[Changelog](https://github.com/kiloloop/agent-memory/blob/main/CHANGELOG.md)
+
+## Is this the right tool for you?
+
+| You want | Use |
+| --- | --- |
+| Notes for one repository that all its readers may see | `AGENTS.md` or `CLAUDE.md`; no tool needed |
+| Your own rules in every project, with Claude Code only, on one machine | `~/.claude/CLAUDE.md`; no tool needed |
+| The same decisions in Claude Code **and** Codex, across projects or machines, as files you can review | **agent-memory** |
+| Private notes about a public or shared repository, kept out of its history | **agent-memory** |
+| Whole sessions recorded for you, or search over past work | A tool with a database or server; agent-memory does neither |
 
 ## Quick Start
 
-First time: install and bind. Every session after: recall context, capture decisions.
+You need Python 3.10 or newer. Sync needs git 2.25 or newer, and the
+session-start hooks use Bash.
 
 ### With your coding agent
 
@@ -24,136 +46,196 @@ Set up cross-session memory with agent-memory-cli from
 https://pypi.org/project/agent-memory-cli/ and its source,
 https://github.com/kiloloop/agent-memory.
 
-Install with Python 3.10+. Ask for my home and project name, initialize and
-bind this repository, and git-ignore the binding. Set up my runtime's hook
-and install the source's skills/agent-memory skill; report conflicts.
+Install with Python 3.10+. Unless I name others, use ~/agent-memory as the
+home and this repository's folder name as the project.
 
-Capture a decision I provide, with its reason and runtime. Show status and
-doctor. Next session here, recall context and report any truncation or sync
-warning. Ask for my remote before enabling optional sync; keep pushing explicit.
+If that home already exists, check it before you initialize:
+- Run `agent-memory status --home <home>`. If it says `marker: present`, sync
+  is on and this project's notes would be published to that remote. Stop and
+  ask me first.
+- If `projects/` in it already has that project name and this repository isn't
+  bound to it, use an unused name such as owner-repo, so projects don't mix.
+
+Initialize and bind this repository, and git-ignore the binding. Set up my
+runtime's hook and install the source's skills/agent-memory skill. Report
+conflicts; don't overwrite.
+
+Show status and doctor, and tell me the home and project name you used. If I
+have given you a decision, capture it with its reason and runtime; otherwise
+skip that. Next session here, recall context and report any truncation or
+sync warning.
+
+Leave sync off until I give you an empty private remote. Before you enable it,
+tell me that each session start then tries to commit and push uncommitted notes.
 ```
 
 ### Manually
 
-Python 3.10+ is required; sync needs git 2.25+, hooks use Bash, and
-`archive`/`restore` are POSIX-only.
+1. **Once per machine**, install the command and the skill. The package is
+   `agent-memory-cli`; the command is `agent-memory`. The skill tells your agent
+   when to read and when to save.
 
-1. **Install** with `uv tool install agent-memory-cli` or
-   `python -m pip install agent-memory-cli`. The distribution and the command
-   differ: installing `agent-memory-cli` gives you `agent-memory`. Put it on
-   your agent's PATH.
-2. **Bind**, from your repository root:
+   ```bash
+   uv tool install agent-memory-cli
+   git clone https://github.com/kiloloop/agent-memory.git agent-memory-source
+   mkdir -p ~/.claude/skills ~/.agents/skills
+   cp -R agent-memory-source/skills/agent-memory ~/.claude/skills/
+   cp -R agent-memory-source/skills/agent-memory ~/.agents/skills/
+   ```
+
+   Without uv, run `python -m pip install agent-memory-cli` instead of the first
+   line. The first `cp` is for Claude Code and the second is for Codex.
+
+2. **Once per repository**, bind it to the folder and install the session-start
+   hook for each agent you use. Replace `my-app` with a name that no other project
+   in the folder has, and use the same name for this project on every machine. Run
+   this from the repository root:
 
    ```bash
    agent-memory init --home "$HOME/agent-memory" --project my-app --repo .
-   ```
-
-   Git-ignore `.agent-memory.json`. Stay here; unset `AGENT_MEMORY_HOME`/`OACP_HOME` or point them at this
-   home: they precede the binding.
-3. **Set up** the runtime you use, then enable the hook there if required:
-
-   ```bash
+   git check-ignore -q .agent-memory.json || printf '\n/.agent-memory.json\n' >> .gitignore
    agent-memory setup claude
-   # Or:
    agent-memory setup codex
+   agent-memory status
    ```
 
-   Then copy the source's [`skills/agent-memory/`][skill] into your agent's
-   skills directory; it teaches the workflow below.
+   Trust the project when your agent asks. Codex also skips the hook until you
+   approve it in `/hooks`. If `AGENT_MEMORY_HOME` or `OACP_HOME` is set, unset it
+   or point it at this folder, because it overrides the binding.
 
-4. **Record now; recall next session** in this repository:
+3. **Try it.** Save a decision, then read it back:
 
    ```bash
    agent-memory capture "Use SQLite for the cache." --why "no daemon" --agent codex
    agent-memory recall
-   agent-memory status
-   agent-memory doctor
    ```
 
-   Use `--agent claude` if appropriate; recall also works now for inspection.
-5. **Optionally sync.** Use an empty private remote. `enable --remote` pushes
-   the initial commit; substitute its URL:
+4. **Sync, if you want it.** Create an empty private repository. `enable` pushes
+   your notes to it right away:
 
    ```bash
    agent-memory enable --remote git@github.com:YOUR_ORG/agent-memory-store.git
-   agent-memory push --agent codex
-   # After another machine pushes, with a clean local tree:
-   agent-memory pull --agent claude
    ```
 
-   Elsewhere, `agent-memory clone <remote-url> --home <local-home>`, then repeat
-   binding and setup. Bind each machine separately; push explicitly.
+   On each other machine, do step 1, clone the folder, then do step 2 in each
+   repository:
+
+   ```bash
+   agent-memory clone git@github.com:YOUR_ORG/agent-memory-store.git --home "$HOME/agent-memory"
+   ```
+
+   From then on, **starting a session commits and pushes the notes that are
+   waiting**, so keep secrets out of the folder. It leaves out events and debriefs
+   that another agent wrote. Run `agent-memory push` before you switch machines to
+   send everything.
 
 ## How It Works
 
-![Four project memory files with sample Markdown](https://raw.githubusercontent.com/kiloloop/agent-memory/main/docs/images/project-memory.jpg)
+### The files
 
-*Illustrative files; not a bundled application UI.*
+```text
+~/agent-memory/
+├── projects/
+│   └── my-app/memory/         read only in this project
+│       ├── project_facts.md   what stays true about the project
+│       ├── decision_log.md    what was decided, and why
+│       ├── open_threads.md    unfinished work, and who has it
+│       ├── known_debt.md      problems left for later
+│       └── archive/           retired files
+└── org-memory/                read in every project
+    ├── recent.md              what is going on across your projects
+    ├── decisions.md           decisions that cover every project
+    ├── rules.md               rules every agent should follow
+    ├── events/                dated records of a decision, event or rule
+    └── debriefs/              session summaries
+```
 
-OACP defines the layout; this tool implements it. The four active files in
-`projects/<name>/memory/` hold notes such as these trimmed samples:
+`recall` prints the seven `.md` files in this order. It never prints `archive/`,
+`events/` or `debriefs/`; an agent opens one of those files by name when the work
+needs it.
 
-| File | Purpose and sample |
+`capture` writes to `decision_log.md`. You and your agent edit the other files
+directly. To change a decision, capture a new one and leave the old entry as it
+is.
+
+The layout comes from [OACP](https://github.com/kiloloop/oacp). You don't need
+OACP to use it.
+
+### A session
+
+![Codex runs agent-memory capture to save "Use SQLite for the cache", the decision lands in the decision log, and Claude Code finds it with agent-memory recall in its next session.](https://raw.githubusercontent.com/kiloloop/agent-memory/main/docs/images/follow-one-decision.gif)
+
+| When | What happens |
 | --- | --- |
-| `project_facts.md` | Stable facts: FastAPI backend; Postgres; no PII in logs. |
-| `decision_log.md` | Choices: 2026-05-09 — retry 5xx three times, with backoff and jitter. |
-| `open_threads.md` | Work and owners: OAuth refresh race — waiting on Codex. |
-| `known_debt.md` | Problems: replace the hard-coded session TTL with a setting. |
+| It starts | The hook syncs the folder if you've set a remote, then lists the seven files without their contents. Your agent runs `recall` to read them. |
+| You work | Your agent runs `capture` when you decide something a later session should know. |
+| Before you stop | Your agent updates the open threads and known debt, and runs `push` if you sync. |
 
-Date entries; supersede decisions by adding new ones. Close or pause threads,
-write for humans, and distill transcripts. Edit other files directly; promote
-debt to a thread when work starts.
+Nothing is recorded in the background. A note exists because you or your agent
+wrote it down.
 
-`org-memory/` sits beside `projects/`: `recent.md`, `decisions.md`, and
-`rules.md` carry shared context; `events/` and `debriefs/` hold records.
-Most notes belong to a project. Use org memory only across repositories.
+### Sync
 
-Home resolution: `--home` → `AGENT_MEMORY_HOME` → `OACP_HOME` → nearest ancestor
-`.agent-memory.json` → workspace marker → `~/agent-memory`. A workspace marker
-points into a home's `projects/` tree. Project selection uses `--project` or a
-matching binding/marker. OACP is not required.
+- `push` and `pull --agent NAME` commit only memory files. The `keys/` folder and
+  the receipts from `setup` stay on each machine.
+- When two machines change the same Markdown note, sync merges it and keeps what
+  each one added. If both rewrote the same line, it keeps both versions and names
+  the file so you can tidy it.
+- A conflict in any other file stops the sync, names the file and keeps your
+  commit.
+- If a push fails, the commit stays on your machine. The next session start tries
+  again, or you can run `agent-memory push`.
 
-Sync makes the home a git repository with an allowlist and `.oacp-memory-repo`
-marker. `push` and `pull --agent NAME` commit selected paths, rebase when behind,
-and deliver. A plain `pull` updates a clean tree and reports unpushed commits.
-Conflicts abort the rebase and retain local commits. Keys and setup receipts
-stay local. Network and rebase operations time out after 30 seconds.
+The [sync reference][sync] has the details.
 
-`setup` installs a SessionStart hook. `startup` lists
-metadata for the four project files, then the three curated org files; it
-injects no content. `--pull` commits and syncs first under the runtime identity, warning on failure. The
-[`agent-memory` skill][skill] tells the agent to run `recall` for an 8,000-character bounded read. Raise
-`--max-chars` or read remaining files directly when cut. `capture` records
-decisions during work. At the end, update threads and debt, optionally publish
-a summary with `debrief write`, and explicitly `push`; no push hook is installed.
+### Which folder is used
 
-Startup and recall exclude `archive/`, `events/`, and `debriefs/`. This is not
-a vector database, RAG pipeline, or chat-history store: no embeddings,
-similarity queries, synthesis, or indexing. Recall reads a fixed file set.
+The first match wins: `--home`, `AGENT_MEMORY_HOME`, `OACP_HOME`, the nearest
+`.agent-memory.json` at or above the working directory, an OACP workspace marker,
+then `~/agent-memory`. `agent-memory status` prints the folder and the rule that
+chose it.
 
-### Commands
+## Commands
 
-| Command | Purpose |
+| To | Run |
 | --- | --- |
-| [`status`][status] | Inspect home and sync. |
-| [`doctor`][doctor] | Check health; repair nothing. |
-| [`init`][init] | Scaffold and bind. |
-| [`org init`][init] | Scaffold org memory. |
-| [`enable`][sync] | Enable git sync. |
-| [`clone`][sync] | Clone a memory remote. |
-| [`pull`][sync] | Fast-forward from upstream. |
-| [`push`][sync] | Commit selected files and push. |
-| [`disable`][sync] | Disable sync. |
-| [`archive`][archive-and-restore] | Archive a supplementary file. |
-| [`restore`][archive-and-restore] | Restore to an empty slot. |
-| [`setup`][setup] | Install runtime integration. |
-| [`startup`][startup] | Print the metadata manifest. |
-| [`capture`][capture-and-recall] | Record a decision. |
-| [`recall`][capture-and-recall] | Read bounded context. |
-| [`debrief write`][debrief-write] | Publish a session summary. |
-| [`event write`][event-write] | Publish an org-memory event. |
+| Create the folder and bind a repository | [`init`][init], [`org init`][init] |
+| Install the session-start hook | [`setup claude`][setup], [`setup codex`][setup] |
+| List the files, or print them | [`startup`][startup], [`recall`][capture-and-recall] |
+| Save a decision | [`capture`][capture-and-recall] |
+| Publish a session summary or an event | [`debrief write`][debrief-write], [`event write`][event-write] |
+| Retire a file, or bring it back | [`archive`][archive-and-restore], [`restore`][archive-and-restore] (not on Windows) |
+| Sync | [`enable`][sync], [`clone`][sync], [`pull`][sync], [`push`][sync], [`disable`][sync] |
+| Check the folder and its sync | [`status`][status], [`doctor`][doctor] |
 
-[skill]: https://github.com/kiloloop/agent-memory/tree/main/skills/agent-memory
+## Limits
+
+- It is pre-alpha. The first release was in September 2026.
+- Notes help only if they're written and read. The skill tells your agent when,
+  but nothing forces it.
+- There is no search, and there are no embeddings. `recall` prints the same files
+  every time.
+- `recall` stops at 8,000 characters and says so. Raise the limit with
+  `--max-chars`.
+
+If you stop using it, you still have a folder of Markdown files.
+
+## Development
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+make preflight
+make wheel-check
+```
+
+`preflight` lints, tests and builds. `wheel-check` installs the built wheel in a
+throwaway venv and tries it.
+
+## License
+
+Apache-2.0. See [LICENSE](https://github.com/kiloloop/agent-memory/blob/main/LICENSE).
+
 [status]: https://github.com/kiloloop/agent-memory/blob/main/docs/commands.md#status
 [doctor]: https://github.com/kiloloop/agent-memory/blob/main/docs/commands.md#doctor
 [init]: https://github.com/kiloloop/agent-memory/blob/main/docs/commands.md#init
@@ -164,75 +246,3 @@ similarity queries, synthesis, or indexing. Recall reads a fixed file set.
 [capture-and-recall]: https://github.com/kiloloop/agent-memory/blob/main/docs/commands.md#capture-and-recall
 [debrief-write]: https://github.com/kiloloop/agent-memory/blob/main/docs/commands.md#debrief-write
 [event-write]: https://github.com/kiloloop/agent-memory/blob/main/docs/commands.md#event-write
-
-## Examples
-
-Scratch run in `/private/tmp/am-readme-demo`: init/startup/recall excerpts;
-other outputs complete.
-
-```console
-$ agent-memory init --home memory --project demo
-Initialized memory home: /private/tmp/am-readme-demo/memory
-```
-
-```console
-$ agent-memory startup --home memory --project demo --runtime claude --max-chars 420
-agent-memory startup (claude): home /private/tmp/am-readme-demo/memory (flag), project demo (flag)
-Project memory, read in this order (states are readability only; no content is injected):
-```
-
-```console
-$ agent-memory capture 'Use SQLite for the cache.' --why 'no daemon' --agent codex --home memory --project demo
-captured: /private/tmp/am-readme-demo/memory/projects/demo/memory/decision_log.md (## 2026-09-07)
-- **Use SQLite for the cache.** Why: no daemon (codex, 2026-09-07T01:53:42Z)
-```
-
-```console
-$ agent-memory recall --home memory --project demo --max-chars 850
-## 2026-09-07
-
-- **Use SQLite for the cache.** Why: no daemon (codex, 2026-09-07T01:53:42Z)
-```
-
-```console
-$ agent-memory status --home memory
-home: memory
-source: flag
-exists: yes
-marker: absent
-gitignore: canonical
-org-memory: present
-projects: 1 with a memory dir
-sync: not configured
-```
-
-```console
-$ agent-memory doctor --home memory
-[+] Org Memory
-    [+] org-memory/debriefs/ — present
-    [+] debriefs/ — empty store, nothing to validate
-
-[-] Memory Sync
-    [-] .oacp-memory-repo — not configured; memory sync hooks are disabled
-        Run: agent-memory enable [--remote URL]
-
-No issues found.
-```
-
-## Project
-
-- [PyPI package: agent-memory-cli](https://pypi.org/project/agent-memory-cli/)
-- [Source](https://github.com/kiloloop/agent-memory)
-- [OACP](https://github.com/kiloloop/oacp)
-
-## License
-
-Apache-2.0. See [LICENSE](https://github.com/kiloloop/agent-memory/blob/main/LICENSE).
-
-## Development
-
-Activate `.venv` before running the two `make` commands.
-
-    python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-    make preflight     # lint, test, build
-    make wheel-check   # install the built wheel in a throwaway venv and prove it operates a home
