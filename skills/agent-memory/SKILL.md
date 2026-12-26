@@ -15,14 +15,14 @@ This skill ships in the agent-memory release it describes. Install that
 release:
 
 ```bash
-python -m pip install agent-memory-cli==0.1.5
+python -m pip install agent-memory-cli==0.1.6
 ```
 
-`uv tool install agent-memory-cli==0.1.5` works too. The distribution is
+`uv tool install agent-memory-cli==0.1.6` works too. The distribution is
 `agent-memory-cli`; the command it installs is `agent-memory`.
 
 Before relying on anything below, confirm the version:
-`agent-memory --version` must print `agent-memory 0.1.5`. If it prints an
+`agent-memory --version` must print `agent-memory 0.1.6`. If it prints an
 older version, install this one. If it prints a newer one, replace this skill
 with the `skills/agent-memory/` directory from that release's tag.
 
@@ -113,18 +113,24 @@ This section applies only to a home with sync enabled, through
 `agent-memory enable --remote <url>`; `status` shows whether it is.
 
 - **Pull** runs at session start through the hook (`startup --pull`). On a
-  clean home it only updates. On a home with local memory changes it also
-  commits the allowlisted changes under the runtime's name and delivers them
-  to the remote. By hand, `agent-memory pull` updates a clean home, and
+  clean home with nothing unpushed it only updates. On a home with local memory
+  changes it also commits the allowlisted changes under the runtime's name and
+  delivers them to the remote, with any commits an earlier sync left behind,
+  even when the home is clean. Commits that carry a path outside the allowlist
+  stay local and are named. By hand, `agent-memory pull` updates a clean home, and
   `pull --agent <name>` does the same commit-and-deliver on a dirty one.
 - **Push** is the deliberate end-of-session step, once threads and debt are
   up to date: `agent-memory push --agent <name>`. `setup` installs no push
   hook, but the next session's start publishes whatever this session left
   uncommitted. Treat every memory edit as headed for the remote.
 - Both commit only allowlisted memory paths, and anything else in the home stays
-  as it is. A rebase conflict aborts and keeps the local commit: report the
-  paths it names and do not resolve them by guessing. A credential helper
-  blocked by a sandbox is reported as such; rerun outside the sandbox.
+  as it is. Markdown notes that two machines changed are merged, keeping what
+  each added; that is not curation. If the output says both sides changed the same
+  or neighbouring lines, leave the result as it is and report the file to the
+  coordinator, or whoever curates that memory, to consolidate. A conflict in any
+  other file aborts and keeps the local commit: report the paths it names and do
+  not resolve them by guessing. A credential helper blocked by a sandbox is
+  reported as such; rerun outside the sandbox.
 
 ## Set up and check health
 

@@ -89,12 +89,12 @@ Install the release this skill ships in, then copy this directory into your
 agent's skills directory:
 
 ```bash
-python -m pip install agent-memory-cli==0.1.5
+python -m pip install agent-memory-cli==0.1.6
 mkdir -p ~/.claude/skills && cp -R skills/agent-memory ~/.claude/skills/   # Claude Code
 mkdir -p ~/.agents/skills && cp -R skills/agent-memory ~/.agents/skills/   # Codex
 ```
 
-`agent-memory --version` should print `agent-memory 0.1.5`. In a repository,
+`agent-memory --version` should print `agent-memory 0.1.6`. In a repository,
 `agent-memory setup claude` or `setup codex` installs the session-start hook
 that pulls the home and prints the manifest. The skill teaches the rest. The
 full procedure is in [`SKILL.md`](SKILL.md).

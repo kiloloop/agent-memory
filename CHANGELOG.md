@@ -4,6 +4,16 @@ All notable changes to agent-memory are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.6 - 2026-12-26
+
+### Fixed
+
+- `capture` keeps every decision it reports as saved, however many agents save at once or while a sync runs ([capture](docs/commands.md#capture-and-recall)).
+- `pull` and `push` merge Markdown notes two machines both changed, so machines that each saved no longer block each other ([sync](docs/commands.md#sync)).
+- `push` updates and retries when another machine pushes first ([sync](docs/commands.md#sync)).
+- `startup --pull` and `pull --agent` deliver commits an earlier sync could not push ([sync](docs/commands.md#sync)).
+- `doctor` reports a diverged home, an unfinished git operation and changes that block the sync as errors, not "No issues found" ([doctor](docs/commands.md#doctor)).
+
 ## 0.1.5 - 2026-11-02
 
 ### Added

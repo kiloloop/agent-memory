@@ -4,9 +4,10 @@
 
 Two verbs and one authored text. ``capture`` appends one decision, with its
 provenance, to the project's ``decision_log.md``, newest first under a UTC
-date heading; it never writes through a symlink (a linked component anywhere
+date heading, holding the home's writer lock from the read to the replace so
+captures running at once all land; it never writes through a symlink (a linked component anywhere
 below the home, the file included, is refused, never followed), replaces the
-file atomically with the file's own mode, and touches no other file. ``recall`` prints the content of the files the
+file atomically with the file's own mode, and touches no other memory file. ``recall`` prints the content of the files the
 startup manifest lists, in the manifest's order, cut at a character budget
 with a notice: the bounded read the manifest describes but never performs.
 ``archive/``, ``events/`` and ``debriefs/`` are never loaded.
@@ -22,10 +23,11 @@ import os
 import re
 import secrets
 import stat as stat_mod
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import layout, startup
+from . import layout, locking, startup
 
 SCHEMA_VERSION = 1
 DECISION_FILE = "decision_log.md"
@@ -86,10 +88,13 @@ def capture(
     layout.validate_project_name(project)
     memory = layout.project_memory_dir(home, project)
     path = memory / DECISION_FILE
-    moment = now or dt.datetime.now(dt.timezone.utc)
     agent_name = agent or default_agent()
-    entry = format_entry(decision, why=why, agent=agent_name, source=source, now=moment)
-    date = _iso(moment)[:10]
+
+    def compose() -> Tuple[str, str]:
+        moment = now or dt.datetime.now(dt.timezone.utc)
+        return _iso(moment)[:10], format_entry(decision, why=why, agent=agent_name, source=source, now=moment)
+
+    compose()  # an empty decision is refused before anything else
 
     link = _linked_component(home, path)
     if link is not None:
@@ -99,20 +104,17 @@ def capture(
             f"project {project!r} has no memory tier at {memory}; create it with `agent-memory init --project {project}`"
         )
     try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        raise WorkflowError(f"{path} is missing; recreate it with `agent-memory init --project {project}`") from None
+        # A dry run writes nothing, the lock file included.
+        with nullcontext() if dry_run else locking.home_lock(home):
+            info, before = _read_log(path, project)
+            date, entry = compose()  # stamped under the lock, so the log's order is the clock's
+            if not dry_run:
+                _replace_text(path, insert_entry(before, date, entry), mode=stat_mod.S_IMODE(info.st_mode))
+    except locking.LockBusy as exc:
+        raise WorkflowError(f"{exc}; nothing was written") from exc
     except OSError as exc:
-        raise WorkflowError(f"cannot inspect {path}: {exc}") from exc
-    if not stat_mod.S_ISREG(info.st_mode):
-        raise WorkflowError(f"{path} is not a regular file")
-    try:
-        before = path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise WorkflowError(f"cannot read {path}: {exc}") from exc
-
-    after = insert_entry(before, date, entry)
-    result = {
+        raise WorkflowError(f"cannot lock {home} for writing: {exc}; nothing was written") from exc
+    return {
         "schema_version": SCHEMA_VERSION,
         "action": "capture",
         "home": str(home),
@@ -122,13 +124,23 @@ def capture(
         "entry": entry,
         "agent": agent_name,
         "dry_run": dry_run,
-        "written": False,
+        "written": not dry_run,
     }
-    if dry_run:
-        return result
-    _replace_text(path, after, mode=stat_mod.S_IMODE(info.st_mode))
-    result["written"] = True
-    return result
+
+
+def _read_log(path: Path, project: str) -> Tuple[os.stat_result, str]:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise WorkflowError(f"{path} is missing; recreate it with `agent-memory init --project {project}`") from None
+    except OSError as exc:
+        raise WorkflowError(f"cannot inspect {path}: {exc}") from exc
+    if not stat_mod.S_ISREG(info.st_mode):
+        raise WorkflowError(f"{path} is not a regular file")
+    try:
+        return info, path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise WorkflowError(f"cannot read {path}: {exc}") from exc
 
 
 def insert_entry(text: str, date: str, entry: str) -> str:

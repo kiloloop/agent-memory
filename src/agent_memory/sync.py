@@ -27,9 +27,13 @@ every write comes back with a before/after receipt that names them.
 
 The network verbs (fetch, pull, push, clone) run under a 30 s timeout.
 ``push`` and ``pull --agent`` commit allowlisted changes before fetching,
-rebase when behind, then deliver. A clean ``pull`` without an agent updates
-and reports unpushed commits. Conflicts abort the rebase and keep local
-commits; rejected delivery also leaves them local. ``pull`` takes a hold
+rebase when behind, then deliver; a push another machine beat to the remote
+is updated and tried again. A clean ``pull`` without an agent updates
+and reports unpushed commits. A Markdown note both sides changed is merged by
+:mod:`agent_memory.merge_notes`, which git runs as a merge driver and which
+keeps every line either side added; the immutable records (events, debriefs,
+the archive) and any other file are never merged. A conflict there aborts the
+rebase and keeps local commits; rejected delivery also leaves them local. ``pull`` takes a hold
 predicate from its caller: a selected path it holds is left uncommitted for
 whoever wrote it, which keeps the engine content-blind when the predicate
 has to read a file to name its author. An update never moves a tracked
@@ -40,28 +44,31 @@ through the fast-forward or rebase in place.
 of them syncs a home at a time and a second waits for the first. A rebase
 found in progress is never this verb's to abort: one is refused before
 anything is written, and checked for again just before the verb's own rebase.
+The step that moves the working tree also holds the home's writer lock
+(:mod:`agent_memory.locking`), so no ``capture`` reads a file on one side of
+an update and replaces it on the other.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+import random
+import re
+import shlex
 import shutil
 import socket
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from . import layout
+from . import layout, locking, merge_notes
 from .git_runner import GitResult, GitRunner, run_git
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - no flock here; the in-progress checks still apply
-    fcntl = None  # type: ignore[assignment]
 
 MARKER_FILE = layout.MARKER_FILE
 GITIGNORE_FILE = layout.GITIGNORE_FILE
@@ -74,9 +81,26 @@ DEFAULT_BRANCH = "main"
 #: The sync lock, a file under the git directory that ``pull`` and ``push`` hold with flock.
 LOCK_FILE = "agent-memory-sync.lock"
 #: How long a verb waits for another sync of the same home: the longest a holder can
-#: run is its four network-bounded steps (fetch, rebase, abort, push).
-LOCK_WAIT_SECONDS: float = 4 * NETWORK_TIMEOUT_SECONDS
+#: run is its four network-bounded steps (fetch, rebase, abort, push) and the push retries.
+LOCK_WAIT_SECONDS: float = 5 * NETWORK_TIMEOUT_SECONDS
 _LOCK_POLL_SECONDS = 0.1
+#: How long a verb keeps starting another update-and-push after other machines push first. Short,
+#: because the session-start hooks stop the verb at 30 s; the next session start tries again.
+PUSH_RETRY_SECONDS: float = 15
+
+#: The name ``capture`` stages its write under, beside the file it replaces.
+_STAGING_FILE = re.compile(r"(?:^|/)\.[^/]+\.[0-9a-f]{8}\.tmp$")
+
+_MERGE_DRIVER = "agent-memory-notes"
+#: Which files the note merge applies to, as git attributes; the last matching line wins.
+_MERGE_ATTRIBUTES = "".join(
+    f"{pattern} {value}\n"
+    for pattern, value in (
+        (f"/{layout.ORG.pattern}/*.md", f"merge={_MERGE_DRIVER}"),
+        (f"/{layout.PROJECT.pattern}/**/*.md", f"merge={_MERGE_DRIVER}"),
+        (f"/{layout.PROJECT.pattern}/archive/**", "!merge"),
+    )
+)
 
 #: The agent name a commit is published under, when the caller does not pass one.
 ENV_AGENT = "AGENT_MEMORY_AGENT"
@@ -403,11 +427,11 @@ def pull(
     with _sync_lock(home, runner, "memory pull") as busy:
         if busy:
             return busy
-        if _operation_in_progress(home, runner):
+        if operation_in_progress(home, runner):
             return Outcome("operation_in_progress", False, ("memory pull: a git operation is in progress; finish it first.",))
         if changed_paths(home, runner):
             if agent:
-                return _sync_changes(home, agent=agent, runner=runner, env=env, hold=hold)
+                return _sync_changes(home, agent=agent, runner=runner, env=env, hold=hold, automatic=True)
             return Outcome("dirty", False, ("memory pull: uncommitted changes present; pass --agent NAME to commit and sync.",))
         state = git_state(home, runner=runner, fetch=True)
         if not state.has_remote:
@@ -420,6 +444,10 @@ def pull(
         if not updated.ok:
             return updated
         current = git_state(home, runner=runner, fetch=False) if state.behind else state
+        if current.ahead and agent:
+            # Commits an earlier sync could not deliver; nothing is left to commit.
+            return _sync_changes(home, agent=agent, runner=runner, env=env, hold=hold, automatic=True,
+                                 earlier=updated.lines if state.behind else ())
         if current.ahead:
             # Nothing came down unless it was behind; "already synced" would contradict the count.
             pulled = updated.lines if state.behind else ()
@@ -442,7 +470,7 @@ def push(
     with _sync_lock(home, runner, "memory push") as busy:
         if busy:
             return busy
-        if _operation_in_progress(home, runner):
+        if operation_in_progress(home, runner):
             return Outcome("operation_in_progress", False, ("memory push: a git operation is in progress; finish it first.",))
         return _sync_changes(home, agent=agent, runner=runner, env=env)
 
@@ -454,7 +482,7 @@ def _sync_lock(home: Path, runner: Optional[GitRunner], verb: str) -> Iterator[O
     flock belongs to the open file, so the kernel releases it when the holder exits,
     however it exits: a crashed sync never leaves the home locked. The file stays.
     """
-    if fcntl is None:  # pragma: no cover
+    if locking.fcntl is None:  # pragma: no cover - the in-progress checks still apply
         yield None
         return
     result = _git(home, ["rev-parse", "--git-path", LOCK_FILE], runner)
@@ -462,7 +490,7 @@ def _sync_lock(home: Path, runner: Optional[GitRunner], verb: str) -> Iterator[O
         raise SyncError(f"cannot locate the git directory for the sync lock: {result.output}")
     fd = os.open(home / result.stdout.strip(), os.O_RDWR | os.O_CREAT, 0o644)
     try:
-        if _flock_within(fd, LOCK_WAIT_SECONDS):
+        if locking.flock_within(fd, LOCK_WAIT_SECONDS, poll=_LOCK_POLL_SECONDS):
             yield None
         else:
             yield Outcome("sync_in_progress", False, (
@@ -472,20 +500,8 @@ def _sync_lock(home: Path, runner: Optional[GitRunner], verb: str) -> Iterator[O
         os.close(fd)
 
 
-def _flock_within(fd: int, seconds: float) -> bool:
-    deadline = time.monotonic() + seconds
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                return False
-        time.sleep(_LOCK_POLL_SECONDS)
-
-
-def _operation_in_progress(home: Path, runner: Optional[GitRunner]) -> bool:
-    # Never abort or publish into an operation started by somebody else.
+def operation_in_progress(home: Path, runner: Optional[GitRunner] = None) -> bool:
+    """Whether a rebase, merge, cherry-pick or revert is unfinished: never ours to abort or publish into."""
     for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
         result = _git(home, ["rev-parse", "--git-path", name], runner)
         if not result.ok:
@@ -503,30 +519,101 @@ def _sync_changes(
     runner: Optional[GitRunner],
     env: Optional[Mapping[str, str]],
     hold: Optional[Callable[[str], bool]] = None,
+    automatic: bool = False,
+    earlier: Sequence[str] = (),
 ) -> Outcome:
-    published = _publish(home, agent=agent, runner=runner, env=env, hold=hold)
+    """Commit, update and deliver. ``automatic`` is a delivery nobody asked for by name: it checks what the
+    outgoing commits carry first. ``earlier`` is what an update before this call had to say."""
+    try:
+        # Under the writer lock, so a capture's staging file is never there to be selected.
+        with locking.home_lock(home):
+            published = _publish(home, agent=agent, runner=runner, env=env, hold=hold)
+    except locking.LockBusy as exc:
+        return Outcome("write_in_progress", False, (*earlier, f"memory publish: {exc}; nothing was committed."))
+    lines = [*earlier, *published.lines]
     if not published.ok:
-        return published
+        return replace(published, lines=tuple(lines))
     # Commit before fetch: even a network failure leaves a recoverable local commit.
     state = git_state(home, runner=runner, fetch=True)
-    lines = list(published.lines)
     if not state.has_remote:
         lines.append("memory push: no remote configured; the commit remains local.")
         return Outcome("local_only", True, tuple(lines), published.committed, published.preserved,
                        held=published.held)
-    if not state.fetch_failed and state.has_upstream and state.behind:
-        updated = _update(home, state, runner)
-        lines.extend(updated.lines)
-        if not updated.ok:
-            return Outcome(updated.status, False, tuple(lines), published.committed, published.preserved,
-                           held=published.held)
-        state = git_state(home, runner=runner, fetch=False)
-    return _deliver(home, published, state, lines, runner)
+
+    def commit_late_saves() -> Optional[Outcome]:
+        """Commit what was saved since the publish above, so it rides along instead of blocking the update.
+        The failure, when that commit fails."""
+        nonlocal published
+        late = _publish(home, agent=agent, runner=runner, env=env, hold=hold)
+        if late.committed:
+            lines.append(f"memory publish: committed {len(late.committed)} more file(s) saved during the sync.")
+            published = replace(published, committed=tuple(dict.fromkeys((*published.committed, *late.committed))))
+        return None if late.ok else late
+
+    deadline = time.monotonic() + PUSH_RETRY_SECONDS
+    pause = 0.1
+    refused = 0
+    while True:
+        if not state.fetch_failed and state.has_upstream and state.behind:
+            updated = _update(home, state, runner, before=commit_late_saves)
+            lines.extend(line for line in updated.lines if line not in lines)
+            if not updated.ok:
+                return Outcome(updated.status, False, tuple(lines), published.committed, published.preserved,
+                               held=published.held)
+            state = git_state(home, runner=runner, fetch=False)
+        destination: Optional[_Destination] = None
+        if automatic and not state.fetch_failed and (state.ahead or not state.has_upstream):
+            destination = _destination(home, state, runner)
+            if destination is None:
+                lines.append(
+                    "memory push: git is not set to push this branch to the upstream it follows; the commits "
+                    "remain local. Use `agent-memory push` to push them the way git is configured."
+                )
+                return Outcome("no_destination", False, tuple(lines), published.committed, published.preserved,
+                               held=published.held)
+            excluded = outgoing_excluded(home, state, runner, destination)
+            if excluded is None or excluded:
+                lines.append(
+                    "memory push: the unpushed commits could not be inspected; they remain local." if excluded is None
+                    else f"memory push: unpushed commits carry {len(excluded)} path(s) outside the memory allowlist; "
+                    f"they remain local until those are out of the history: {', '.join(excluded)}"
+                )
+                return Outcome("outside_allowlist", False, tuple(lines), published.committed, published.preserved,
+                               held=published.held)
+        delivered = _deliver(home, published, state, list(lines), runner, destination=destination)
+        if delivered.status != "push_failed" or not state.has_upstream or time.monotonic() >= deadline:
+            return delivered
+        # Another machine pushed first, or the remote refuses the push. git's words for the two are
+        # localized, so ask the upstream; the other push may still be landing, so ask twice.
+        time.sleep(pause * random.uniform(0.5, 1.5))
+        pause = min(pause * 1.5, 1.0)
+        state = git_state(home, runner=runner, fetch=True)
+        refused = 0 if state.behind else refused + 1
+        if state.fetch_failed or refused > 1:
+            return delivered
 
 
-def _update(home: Path, state: GitState, runner: Optional[GitRunner]) -> Outcome:
+def _update(
+    home: Path, state: GitState, runner: Optional[GitRunner], *,
+    before: Optional[Callable[[], Optional[Outcome]]] = None,
+) -> Outcome:
+    """Bring the fetched upstream in under the home's writer lock; ``before`` runs first, inside it,
+    and an outcome it returns ends the update there."""
     if not state.behind:
         return Outcome("up_to_date", True, ("memory pull: already synced.",))
+    try:
+        with locking.home_lock(home):
+            if before is not None:
+                failed = before()
+                if failed is not None:
+                    return failed
+                state = git_state(home, runner=runner, fetch=False)
+            return _update_locked(home, state, runner)
+    except locking.LockBusy as exc:
+        return Outcome("write_in_progress", False, (f"memory pull: {exc}; local commits retained.",))
+
+
+def _update_locked(home: Path, state: GitState, runner: Optional[GitRunner]) -> Outcome:
     remaining = changed_paths(home, runner)
     blocking = _blocking_paths(home, state, remaining, runner)
     if blocking:
@@ -548,20 +635,23 @@ def _update(home: Path, state: GitState, runner: Optional[GitRunner]) -> Outcome
         ))
     # The sync lock keeps every other agent-memory verb out; this catches a rebase another
     # tool began after the precheck, which a failed rebase of ours would otherwise abort.
-    if _operation_in_progress(home, runner):
+    if operation_in_progress(home, runner):
         return Outcome("operation_in_progress", False, ("memory pull: a git operation began during the sync; finish it first.",))
     # Rebase exactly the fetched upstream. Do not stash unrelated edits or reuse
-    # a recorded conflict resolution: a conflicting same-path add must surface.
-    result = _git(home, ["-c", "rerere.enabled=false", "-c", "rebase.updateRefs=false",
-                        "rebase", "--no-autostash", state.upstream],
-                  runner, timeout=NETWORK_TIMEOUT_SECONDS)
+    # a recorded conflict resolution: a conflicting same-path record must surface.
+    with _merge_driver_config() as driver:
+        result = _git(home, [*driver, "-c", "rerere.enabled=false", "-c", "rebase.updateRefs=false",
+                            "rebase", "--merge", "--no-autostash", state.upstream],
+                      runner, timeout=NETWORK_TIMEOUT_SECONDS)
     if result.ok:
-        return Outcome("synced", True, ("memory pull: rebased local commits onto upstream.", *_kept_lines(remaining)))
+        return Outcome("synced", True, (
+            "memory pull: rebased local commits onto upstream.", *_merged_lines(result.output), *_kept_lines(remaining),
+        ))
     conflicts = _git(home, ["diff", "--name-only", "--diff-filter=U", "-z"], runner)
     paths = [path for path in conflicts.stdout.split("\0") if path] if conflicts.ok else []
-    if _operation_in_progress(home, runner):
+    if operation_in_progress(home, runner):
         aborted = _git(home, ["rebase", "--abort"], runner, timeout=NETWORK_TIMEOUT_SECONDS)
-        if not aborted.ok or _operation_in_progress(home, runner):
+        if not aborted.ok or operation_in_progress(home, runner):
             return Outcome("rebase_abort_failed", False, (
                 f"memory pull: rebase failed and could not be aborted; manual recovery required. {aborted.output}",
             ))
@@ -571,6 +661,39 @@ def _update(home: Path, state: GitState, runner: Optional[GitRunner]) -> Outcome
         f"memory pull: {'rebase timed out' if result.timed_out else 'rebase failed'}; "
         f"local commits retained. Conflicting paths or git error: {detail}",
     ))
+
+
+@contextmanager
+def _merge_driver_config() -> Iterator[List[str]]:
+    """The ``git -c`` options that merge notes with :mod:`agent_memory.merge_notes`, for one command.
+
+    Nothing is written to the home or its configuration; a driver that cannot run is an ordinary conflict.
+    """
+    command = " ".join(shlex.quote(part) for part in (sys.executable, "-I", os.path.abspath(merge_notes.__file__)))
+    driver = command.replace("%", "%%") + " %O %A %B %P"
+    with tempfile.TemporaryDirectory(prefix="agent-memory-attributes-") as directory:
+        attributes = Path(directory) / "attributes"
+        attributes.write_text(_MERGE_ATTRIBUTES, encoding="utf-8")
+        yield ["-c", f"core.attributesFile={attributes}", "-c", f"merge.{_MERGE_DRIVER}.driver={driver}"]
+
+
+def _merged_lines(output: str) -> List[str]:
+    merged: Dict[str, bool] = {}
+    for line in output.splitlines():
+        _, found, report = line.partition(merge_notes.REPORT_PREFIX)
+        if found:
+            row = json.loads(report)
+            merged[row["path"]] = merged.get(row["path"], False) or row["contested"]
+    lines = []
+    if merged:
+        lines.append(f"memory pull: merged notes both sides changed: {', '.join(merged)}")
+    contested = [path for path, both in merged.items() if both]
+    if contested:
+        lines.append(
+            "memory pull: both sides changed the same or neighbouring lines; what each added was kept "
+            f"for the coordinator to consolidate: {', '.join(contested)}"
+        )
+    return lines
 
 
 def _blocking_paths(home: Path, state: GitState, remaining: Sequence[str], runner: Optional[GitRunner]) -> List[str]:
@@ -586,6 +709,61 @@ def _blocking_paths(home: Path, state: GitState, remaining: Sequence[str], runne
         return list(remaining)
     touched = [path for path in incoming.stdout.split("\0") if path]
     return [path for path in remaining if path not in untracked or any(_overlaps(path, other) for other in touched)]
+
+
+def update_blockers(home: Path, state: GitState, runner: Optional[GitRunner] = None) -> List[str]:
+    """What would still stop an update after the memory changes are committed: changes the allowlist leaves out."""
+    remaining = [path for path in changed_paths(home, runner) if not layout.is_allowed_memory_path(path)]
+    return _blocking_paths(home, state, remaining, runner)
+
+
+@dataclass(frozen=True)
+class _Destination:
+    """One commit and the one remote branch it goes to: what an automatic delivery inspects, then pushes."""
+
+    commit: str
+    remote: str
+    ref: str
+
+
+def _destination(home: Path, state: GitState, runner: Optional[GitRunner]) -> Optional[_Destination]:
+    """Where HEAD goes when nobody named a place; ``None`` when git's configuration points somewhere else."""
+
+    def read(*args: str) -> str:
+        result = _git(home, args, runner)
+        return result.stdout.strip() if result.ok else ""
+
+    commit, branch = read("rev-parse", "--verify", "HEAD"), read("symbolic-ref", "--short", "-q", "HEAD")
+    if not commit or not branch:
+        return None
+    if state.has_upstream:
+        remote, ref = read("config", f"branch.{branch}.remote"), read("config", f"branch.{branch}.merge")
+    else:
+        remote, ref = _default_remote(home, runner), f"refs/heads/{branch}"
+    elsewhere = read("config", f"branch.{branch}.pushRemote") or read("config", "remote.pushDefault")
+    if remote in ("", ".") or not ref.startswith("refs/heads/") or elsewhere not in ("", remote):
+        return None
+    return _Destination(commit, remote, ref)
+
+
+def outgoing_excluded(
+    home: Path, state: GitState, runner: Optional[GitRunner] = None, destination: Optional[_Destination] = None
+) -> Optional[List[str]]:
+    """The paths outside the allowlist that any unpushed commit adds or changes; ``None`` when git cannot say.
+
+    Every commit is read, not the end state: a file added and removed again still reaches the remote's
+    history. A removal alone publishes nothing. A merge counts only for what it changed itself.
+    """
+    tip = destination.commit if destination else "HEAD"
+    published = f"--remotes={destination.remote}" if destination else "--remotes"
+    scope = [tip, "--not", state.upstream] if state.has_upstream else [tip, "--not", published]
+    result = _git(
+        home, ["log", "-c", "--root", "--format=", "--name-only", "--no-renames", "--diff-filter=d", "-z", *scope], runner
+    )
+    if not result.ok:
+        return None
+    paths = {path.lstrip("\n") for path in result.stdout.split("\0")} - {""}
+    return sorted(path for path in paths if not layout.is_allowed_memory_path(path))
 
 
 def _overlaps(path: str, other: str) -> bool:
@@ -627,7 +805,8 @@ def select_paths(home: Path, runner: Optional[GitRunner] = None) -> Tuple[List[s
     so a widened ignore file cannot smuggle a tier's unsynced subdirectory in.
     """
     pathspecs = [GITIGNORE_FILE, MARKER_FILE, *(f":(glob){tier.pattern}/**" for tier in layout.TIERS)]
-    paths = _status_paths(home, runner, pathspecs)
+    # A capture that was killed can leave its staging file behind; it is nobody's memory.
+    paths = [path for path in _status_paths(home, runner, pathspecs) if not _STAGING_FILE.search(path)]
     selected = sorted(path for path in paths if layout.is_allowed_memory_path(path))
     outside = sorted(path for path in paths if not layout.is_allowed_memory_path(path))
     return selected, outside
@@ -735,6 +914,7 @@ def _deliver(
     lines: List[str],
     runner: Optional[GitRunner],
     receipt: Optional[GitignoreReceipt] = None,
+    destination: Optional[_Destination] = None,
 ) -> Outcome:
     if state.fetch_failed:
         if credential_helper_blocked(state.fetch_output):
@@ -747,7 +927,7 @@ def _deliver(
         lines.append("memory push: remote already up to date.")
         return Outcome("up_to_date", True, tuple(lines), published.committed, published.preserved, receipt,
                        held=published.held)
-    result = _push_remote(home, state, runner)
+    result = _push_exactly(home, state, destination, runner) if destination else _push_remote(home, state, runner)
     if not result.ok:
         if credential_helper_blocked(result.output):
             return _helper_blocked(lines, published, receipt)
@@ -759,6 +939,23 @@ def _deliver(
     lines.append("memory push: delivered to the remote.")
     return Outcome("pushed", True, tuple(lines), published.committed, published.preserved, receipt,
                        held=published.held)
+
+
+def _push_exactly(
+    home: Path, state: GitState, destination: _Destination, runner: Optional[GitRunner]
+) -> GitResult:
+    """Push the inspected commit to its one branch, whatever else the configuration would send along."""
+    result = _git(
+        home,
+        ["push", "--quiet", "--no-follow-tags", "--recurse-submodules=no", destination.remote,
+         f"{destination.commit}:{destination.ref}"],
+        runner,
+        timeout=NETWORK_TIMEOUT_SECONDS,
+    )
+    if result.ok and not state.has_upstream:
+        upstream = f"{destination.remote}/{destination.ref[len('refs/heads/'):]}"
+        _git(home, ["branch", "--quiet", f"--set-upstream-to={upstream}"], runner)
+    return result
 
 
 def _push_remote(home: Path, state: GitState, runner: Optional[GitRunner]) -> GitResult:

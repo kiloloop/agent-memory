@@ -451,7 +451,7 @@ def test_memory_sync_a_failed_status_readout_is_a_warning_not_a_pass(tmp_path: P
             ("remote exists but no upstream branch is configured", Severity.warn, Severity.ok),
         ),
         ({("rev-list", "--left-right", "--count", "HEAD...origin/main"): (0, "2 1")},
-         ("DIVERGED from upstream (2 ahead, 1 behind)", Severity.warn, Severity.ok)),
+         ("DIVERGED from upstream (2 ahead, 1 behind)", Severity.error, Severity.ok)),
         ({("rev-list", "--left-right", "--count", "HEAD...origin/main"): (0, "0 3")},
          ("BEHIND upstream by 3 commit(s)", Severity.warn, Severity.ok)),
         ({("rev-list", "--left-right", "--count", "HEAD...origin/main"): (0, "4 0")},

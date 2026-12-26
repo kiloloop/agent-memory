@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-memory-cli"
 dynamic = ["version"]
-description = "Cross-session memory for coding agents: plain files, git-native, no server"
+description = "Shared memory for Claude Code and Codex across sessions, repositories and machines: plain Markdown, git sync, no server"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -14,7 +14,16 @@ authors = [
   { name = "Kiloloop" },
 ]
 dependencies = []
-keywords = ["agents", "memory", "markdown", "git"]
+keywords = [
+  "claude-code",
+  "codex",
+  "coding-agents",
+  "agent-memory",
+  "persistent-memory",
+  "ai-memory",
+  "markdown",
+  "git",
+]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Environment :: Console",
