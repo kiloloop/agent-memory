@@ -110,12 +110,8 @@ _PROBE_CWD = Path(os.path.abspath(os.sep))
 
 def probe_git(runner: Optional[GitRunner] = None) -> GitProbe:
     """Run ``git --version``. A git absent from PATH, or one the system will not execute, does not run."""
-    try:
-        result = (runner or run_git)(["--version"], cwd=_PROBE_CWD)
-    except OSError:
-        # The runner reports an absent git itself; this is a git it found and could not execute.
-        return GitProbe(False)
-    if result.returncode == EXIT_NOT_FOUND:
+    result = (runner or run_git)(["--version"], cwd=_PROBE_CWD)
+    if not result.started or result.returncode == EXIT_NOT_FOUND:
         return GitProbe(False)
     words = result.stdout.split()
     version = words[2] if result.ok and words[:2] == ["git", "version"] and len(words) > 2 else ""

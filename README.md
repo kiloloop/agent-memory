@@ -225,12 +225,12 @@ If you stop using it, you still have a folder of Markdown files.
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
+make test
 make preflight
-make wheel-check
 ```
 
-`preflight` lints, tests and builds. `wheel-check` installs the built wheel in a
-throwaway venv and tries it.
+`test` runs the suite against the source. `preflight` is what CI runs: it lints,
+builds, installs the wheel in a throwaway venv and runs the suite against it.
 
 ## License
 

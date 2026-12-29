@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agent_memory import events as ev
 from agent_memory import publication
@@ -237,7 +238,6 @@ def test_verify_refuses_a_record_whose_frontmatter_does_not_read_back(tmp_path, 
 
 
 def test_identity_values_survive_a_real_yaml_parser(tmp_path):
-    yaml = pytest.importorskip("yaml")
     record = call(tmp_path, dry_run=True).record.decode("utf-8")
     head = record.split("---\n")[1]
     loaded = yaml.safe_load(head)

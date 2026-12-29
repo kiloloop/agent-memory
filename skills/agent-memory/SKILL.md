@@ -15,14 +15,14 @@ This skill ships in the agent-memory release it describes. Install that
 release:
 
 ```bash
-python -m pip install agent-memory-cli==0.1.6
+python -m pip install agent-memory-cli==0.1.7
 ```
 
-`uv tool install agent-memory-cli==0.1.6` works too. The distribution is
+`uv tool install agent-memory-cli==0.1.7` works too. The distribution is
 `agent-memory-cli`; the command it installs is `agent-memory`.
 
 Before relying on anything below, confirm the version:
-`agent-memory --version` must print `agent-memory 0.1.6`. If it prints an
+`agent-memory --version` must print `agent-memory 0.1.7`. If it prints an
 older version, install this one. If it prints a newer one, replace this skill
 with the `skills/agent-memory/` directory from that release's tag.
 

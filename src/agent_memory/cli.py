@@ -7,11 +7,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import __version__, archive, debrief, doctor, events, org, prerequisites, setup, startup, status, sync, workflow
-from .home import BINDING_FILE, HomeError, HomeResolution, find_project, resolve_home
+from .home import BINDING_FILE, HomeError, HomeResolution, find_project, resolve_home, resolve_home_to_publish
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -289,7 +290,12 @@ def _org_init(args: argparse.Namespace) -> int:
 
 
 def _enable(args: argparse.Namespace) -> int:
-    return _report(sync.init(resolve_home(args.home).path, remote=args.remote, agent=args.agent))
+    resolution = resolve_home_to_publish(args.home)
+    outcome = sync.init(resolution.path, remote=args.remote, agent=args.agent)
+    # Said after the push, so a path the terminal cannot encode must not turn a finished run into a crash.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    used = f"home: {resolution.path} ({resolution.source})".encode(encoding, "backslashreplace").decode(encoding)
+    return _report(replace(outcome, lines=(used, *outcome.lines)))
 
 
 def _clone(args: argparse.Namespace) -> int:

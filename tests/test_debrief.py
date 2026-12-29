@@ -34,6 +34,7 @@ import threading
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agent_memory import debrief as wd
 from agent_memory import org, publication
@@ -897,7 +898,6 @@ YAML_HOSTILE_IDENTIFIERS = [
 
 @pytest.mark.parametrize("value", YAML_HOSTILE_IDENTIFIERS)
 def test_identity_values_survive_a_real_yaml_parser(tmp_path, value):
-    yaml = pytest.importorskip("yaml")
     target = call(tmp_path, agent=value, session="1f3a9c2b").path
     head = target.read_bytes().split(b"---\n")[1].decode("utf-8")
     parsed = yaml.safe_load(head)
@@ -910,7 +910,6 @@ def test_identity_values_survive_a_real_yaml_parser(tmp_path, value):
 
 @pytest.mark.parametrize("field", ["project", "agent", "runtime", "session"])
 def test_every_identity_field_is_quoted(tmp_path, field):
-    yaml = pytest.importorskip("yaml")
     value = {"project": "true", "agent": "null", "runtime": "no", "session": "on"}[field]
     target = call(tmp_path, **{field: value}).path
     parsed = yaml.safe_load(target.read_bytes().split(b"---\n")[1].decode("utf-8"))
@@ -924,7 +923,6 @@ def test_every_identity_field_is_quoted(tmp_path, field):
      "-1", "_", "~", "1.0", "0x1f"],
 )
 def test_yaml_indicator_project_names_stay_readable_strings(tmp_path, project):
-    yaml = pytest.importorskip("yaml")
     target = call(tmp_path, project=project).path
     parsed = yaml.safe_load(target.read_bytes().split(b"---\n")[1].decode("utf-8"))
     assert parsed["project"] == project

@@ -80,7 +80,11 @@ branch), puts the sync allowlist at
 the head of its `.gitignore` as a managed block (existing lines are kept, lines
 an earlier block carried are retired, and the write comes with a before/after
 receipt that names them), drops the sync marker, and makes
-one commit. With `--remote`, `enable` also pushes that initial commit.
+one commit. With `--remote`, `enable` also pushes that initial commit. Its report
+names the home it used. It stops before changing anything when
+`$AGENT_MEMORY_HOME` or `$OACP_HOME` chose the home while the nearest binding or
+workspace marker names another one, or when that cannot be checked: pass
+`--home` to say which you mean.
 
 `push` and `pull --agent NAME` commit only what the allowlist selects, fetch,
 rebase local commits onto upstream when behind, then push. Anything else
@@ -120,7 +124,10 @@ It leaves out a debrief or event that names another agent as its author
 ([startup](#startup)).
 A failed fetch or rejected push leaves newly committed work local. A credential
 helper blocked by the sandbox is reported separately; rerun with the sandbox
-off. `clone` brings a memory repository down; `disable` removes the marker.
+off. `clone` brings a memory repository down. When no files arrive,
+because the remote's default branch is missing or empty, it checks out `main` if the
+memory is there. Otherwise it fails, leaves no clone behind, and with `--force`
+puts the existing home back. `disable` removes the marker.
 Network and rebase operations time out after 30 seconds. The engine does not
 read memory content directly and never touches `keys/`. It needs git 2.25 or newer.
 

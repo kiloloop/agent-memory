@@ -88,6 +88,15 @@ _LOCK_POLL_SECONDS = 0.1
 #: because the session-start hooks stop the verb at 30 s; the next session start tries again.
 PUSH_RETRY_SECONDS: float = 15
 
+#: What git exports to a hook or an alias to say which repository, index and objects it works on.
+_REPOSITORY_ENV = frozenset((
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
+))
+
+_IS_REPO = ("rev-parse", "--is-inside-work-tree")
+_TOPLEVEL = ("rev-parse", "--show-toplevel")
+
 #: The name ``capture`` stages its write under, beside the file it replaces.
 _STAGING_FILE = re.compile(r"(?:^|/)\.[^/]+\.[0-9a-f]{8}\.tmp$")
 
@@ -277,12 +286,15 @@ def gitignore_has_managed_block(text: str) -> bool:
 
 
 def is_git_repo(home: Path, runner: Optional[GitRunner] = None) -> bool:
-    return _git(home, ["rev-parse", "--is-inside-work-tree"], runner).ok
+    return _git(home, _IS_REPO, runner).ok
 
 
 def worktree_root(home: Path, runner: Optional[GitRunner] = None) -> Optional[Path]:
     """The root of the worktree ``home`` sits in, or ``None`` outside any repository."""
-    result = _git(home, ["rev-parse", "--show-toplevel"], runner)
+    return _root(_git(home, _TOPLEVEL, runner))
+
+
+def _root(result: GitResult) -> Optional[Path]:
     if not result.ok or not result.stdout.strip():
         return None
     return Path(result.stdout.strip())
@@ -339,7 +351,7 @@ def init(
     """
     home = _home(home)
     home.mkdir(parents=True, exist_ok=True)
-    if is_git_repo(home, runner):
+    if _ask(home, _IS_REPO, runner).ok:
         _require_root(home, runner)
     else:
         result = _git(home, ["init", "--quiet"], runner)
@@ -354,7 +366,7 @@ def init(
     if write_marker(home):
         lines.append(f"{MARKER_FILE}: created.")
     if remote:
-        verb = "set-url" if _git(home, ["remote", "get-url", DEFAULT_REMOTE], runner).ok else "add"
+        verb = "set-url" if _ask(home, ["remote", "get-url", DEFAULT_REMOTE], runner).ok else "add"
         result = _git(home, ["remote", verb, DEFAULT_REMOTE, remote], runner)
         if not result.ok:
             raise SyncError(f"git remote {verb} failed: {result.output}")
@@ -373,36 +385,103 @@ def clone(home: Path, url: str, *, force: bool = False, runner: Optional[GitRunn
     """Clone a memory repository into ``home``; a non-empty ``home`` is refused unless ``force``.
 
     With ``force`` the existing directory is moved aside to a timestamped
-    sibling first and moved back if the clone fails.
+    sibling first and moved back if the clone fails. A clone that brings no
+    files is a failure: git exits 0 when the remote is empty or its default
+    branch does not exist.
     """
     home = _home(home)
+    runner = runner or _run_git_apart
     if not _is_non_empty(home):
         home.parent.mkdir(parents=True, exist_ok=True)
-        result = _git(home.parent, ["clone", url, str(home)], runner, timeout=NETWORK_TIMEOUT_SECONDS)
-        if not result.ok:
-            raise SyncError(f"git clone failed: {result.output}")
-        return Outcome("cloned", True, (f"Cloned the memory repository into {home}.",))
+        return Outcome("cloned", True, _clone_into(home, url, runner))
     if not force:
         raise SyncError(f"refusing to clone into a non-empty home: {home}; pass --force to move it aside first")
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
-    backup = home.with_name(f"{home.name}.backup-{stamp}")
-    shutil.move(str(home), str(backup))
+    backup = _move_aside(home)
     try:
-        result = _git(home.parent, ["clone", url, str(home)], runner, timeout=NETWORK_TIMEOUT_SECONDS)
+        lines = _clone_into(home, url, runner)
     except Exception:
-        if not home.exists():
-            shutil.move(str(backup), str(home))
-        raise
-    if not result.ok:
+        # The old home was moved away, so whatever is here came from the failed clone.
         if home.exists():
             shutil.rmtree(home)
         shutil.move(str(backup), str(home))
+        raise
+    return Outcome("cloned", True, (f"Moved the existing home aside to {backup}.", *lines))
+
+
+def _run_git_apart(args: Sequence[str], *, cwd: Path, timeout: Optional[float] = None) -> GitResult:
+    """:func:`run_git` without the variables that tie git to another repository, as git sets them for a hook."""
+    env = {name: value for name, value in os.environ.items() if name not in _REPOSITORY_ENV}
+    return run_git(args, cwd=cwd, timeout=timeout, env=env)
+
+
+def _move_aside(home: Path) -> Path:
+    """Rename ``home`` to a timestamped sibling that does not exist yet."""
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
+    first = backup = home.with_name(f"{home.name}.backup-{stamp}")
+    number = 1
+    while os.path.lexists(backup):
+        number += 1
+        backup = first.with_name(f"{first.name}-{number}")
+    try:
+        # Not shutil.move, which would put the home inside a directory that appeared since.
+        os.rename(home, backup)
+    except OSError as exc:
+        raise SyncError(f"cannot move the existing home aside to {backup}: {exc.strerror or exc}") from exc
+    return backup
+
+
+def _clone_into(home: Path, url: str, runner: Optional[GitRunner]) -> Tuple[str, ...]:
+    """Clone into an absent or empty ``home`` and make sure files arrived; what to say about it."""
+    existed = os.path.lexists(home)
+    result = _git(home.parent, ["clone", url, str(home)], runner, timeout=NETWORK_TIMEOUT_SECONDS)
+    if not result.ok:
         raise SyncError(f"git clone failed: {result.output}")
-    return Outcome(
-        "cloned",
-        True,
-        (f"Moved the existing home aside to {backup}.", f"Cloned the memory repository into {home}."),
-    )
+    done = f"Cloned the memory repository into {home}."
+    if not _only_git_arrived(home):
+        return (done,)
+    # Name the repository outright: git refuses to discover one in a directory another user owns.
+    here = [f"--git-dir={home / '.git'}", f"--work-tree={home}"]
+    # Its own configuration, because the user's may define further remotes.
+    urls = _git(home, ["config", "--file", str(home / ".git" / "config"), "--get-regexp", r"^remote\..*\.url$"], runner)
+    remote = urls.stdout.split(".url ", 1)[0][len("remote.") :]
+    prefix = f"refs/remotes/{remote}/"
+    listed = _git(home, [*here, "for-each-ref", "--format=%(refname)", prefix], runner)
+    branches = [ref[len(prefix) :] for ref in listed.stdout.split() if ref != f"{prefix}HEAD"]
+    default = _git(home, [*here, "symbolic-ref", "--short", "-q", "HEAD"], runner).stdout.strip() or "a detached HEAD"
+    if not (urls.ok and listed.ok):
+        problem = f"git cannot read the clone: {urls.output or listed.output}"
+    elif not branches:
+        problem = "the remote has no branches; run `agent-memory enable --remote URL` where the notes are first"
+    elif _git(home, [*here, "cat-file", "-e", f"{prefix}{DEFAULT_BRANCH}:{MARKER_FILE}"], runner).ok:
+        # ``enable`` publishes to DEFAULT_BRANCH, whatever the remote's HEAD names.
+        switched = _git(
+            home, [*here, "checkout", "--quiet", "-B", DEFAULT_BRANCH, "--track", f"{remote}/{DEFAULT_BRANCH}"], runner
+        )
+        if switched.ok:
+            return (done, f"The remote's default branch has no files; checked out {DEFAULT_BRANCH}, which has the memory.")
+        problem = f"cannot check out {DEFAULT_BRANCH}: {switched.output}"
+    else:
+        problem = (
+            f"the remote's default branch, {default}, {'is empty' if default in branches else 'does not exist'}; "
+            f"set it to the branch that holds the memory (it has: {', '.join(branches)})"
+        )
+    _empty_directory(home)
+    if not existed:
+        home.rmdir()
+    raise SyncError(f"git clone brought no files: {problem}")
+
+
+def _only_git_arrived(home: Path) -> bool:
+    return home.is_dir() and [child.name for child in home.iterdir()] == [".git"]
+
+
+def _empty_directory(path: Path) -> None:
+    """Remove what a failed clone left, not the directory: it may have been there before, or be a symlink."""
+    for child in path.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
 
 
 def pull(
@@ -730,7 +809,7 @@ def _destination(home: Path, state: GitState, runner: Optional[GitRunner]) -> Op
     """Where HEAD goes when nobody named a place; ``None`` when git's configuration points somewhere else."""
 
     def read(*args: str) -> str:
-        result = _git(home, args, runner)
+        result = _ask(home, args, runner)
         return result.stdout.strip() if result.ok else ""
 
     commit, branch = read("rev-parse", "--verify", "HEAD"), read("symbolic-ref", "--short", "-q", "HEAD")
@@ -1007,18 +1086,30 @@ def _git(
     return (runner or run_git)(args, cwd=cwd, timeout=timeout)
 
 
+def _ask(home: Path, args: Sequence[str], runner: Optional[GitRunner]) -> GitResult:
+    """Run git where a failure is itself an answer, such as no upstream; a git that did not start gives none.
+
+    Every step that picks a branch or a remote, or decides to create one, asks this way: a guess in place
+    of the answer publishes to the wrong place.
+    """
+    result = _git(home, args, runner)
+    if not result.started:
+        raise SyncError(result.output)
+    return result
+
+
 def _home(value: Path) -> Path:
     return Path(value).expanduser().absolute()
 
 
 def _require_repo(home: Path, runner: Optional[GitRunner]) -> None:
-    if not is_git_repo(home, runner):
+    if not _ask(home, _IS_REPO, runner).ok:
         raise SyncError(f"{MARKER_FILE} is present, but {home} is not a git repository")
     _require_root(home, runner)
 
 
 def _require_root(home: Path, runner: Optional[GitRunner]) -> None:
-    root = worktree_root(home, runner)
+    root = _root(_ask(home, _TOPLEVEL, runner))
     if root is None:
         raise SyncError(f"{home} is not inside a git worktree")
     if root.resolve() != home.resolve():
@@ -1046,23 +1137,23 @@ def _status_porcelain(home: Path, runner: Optional[GitRunner]) -> str:
 
 
 def _has_remote(home: Path, runner: Optional[GitRunner]) -> bool:
-    result = _git(home, ["remote"], runner)
+    result = _ask(home, ["remote"], runner)
     return result.ok and bool(result.stdout.strip())
 
 
 def _default_remote(home: Path, runner: Optional[GitRunner]) -> str:
-    result = _git(home, ["remote"], runner)
+    result = _ask(home, ["remote"], runner)
     remotes = [line.strip() for line in result.stdout.splitlines() if line.strip()] if result.ok else []
     return remotes[0] if remotes else DEFAULT_REMOTE
 
 
 def _upstream(home: Path, runner: Optional[GitRunner]) -> str:
-    result = _git(home, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], runner)
+    result = _ask(home, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], runner)
     return result.stdout.strip() if result.ok else ""
 
 
 def _current_branch(home: Path, runner: Optional[GitRunner]) -> str:
-    result = _git(home, ["branch", "--show-current"], runner)
+    result = _ask(home, ["branch", "--show-current"], runner)
     return result.stdout.strip() if result.ok and result.stdout.strip() else "HEAD"
 
 
