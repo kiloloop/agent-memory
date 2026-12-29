@@ -4,6 +4,15 @@ All notable changes to agent-memory are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.7 - 2026-12-29
+
+### Fixed
+
+- `enable` stops when an environment variable names another home than the repository's binding ([sync](docs/commands.md#sync)).
+- `enable` names the home it used in its report ([sync](docs/commands.md#sync)).
+- `clone` checks out `main`, or fails, when the remote's default branch is missing ([sync](docs/commands.md#sync)).
+- `push` and `pull` say why git could not be started, instead of ending in a traceback ([sync](docs/commands.md#sync)).
+
 ## 0.1.6 - 2026-12-26
 
 ### Fixed

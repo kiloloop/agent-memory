@@ -5,9 +5,8 @@
 
 Run ``make build`` first. Each step is fatal on failure:
 
-1. create a throwaway venv and install the newest ``dist/*.whl`` with no extras, then the
-   pytest requirement the wheel's own ``dev`` extra declares (pyproject.toml stays the one
-   declaration of that bound);
+1. create a throwaway venv and install the newest ``dist/*.whl`` with no extras, and
+   nothing else until step 5;
 2. assert the installed distribution declares no runtime dependencies and that the
    kernel package this tool is leaving is not importable in that venv;
 3. with AGENT_MEMORY_HOME and OACP_HOME stripped from the environment, scaffold a fresh
@@ -21,8 +20,11 @@ Run ``make build`` first. Each step is fatal on failure:
    and ``agent-memory startup --json`` must list the seven tier files as readable;
 4. optionally run ``status`` and ``doctor`` against a live home (``--home``); each may
    exit 0 or 1 there (a dirty tree, an error row), never anything else;
-5. run this checkout's test suite with AGENT_MEMORY_TEST_INSTALLED=1, so the import must
-   come from site-packages and the console script must be on PATH.
+5. install the test requirements the wheel's own ``dev`` extra declares (pyproject.toml
+   stays the one declaration of those bounds) and run this checkout's test suite with
+   AGENT_MEMORY_TEST_INSTALLED=1, so the import must come from site-packages and the console
+   script must be on PATH. This is the one full run ``make preflight`` does; ``make test``
+   runs the suite against the source instead.
 """
 
 from __future__ import annotations
@@ -50,6 +52,8 @@ SCAFFOLD = (
 )
 ORG_FILES = ("recent.md", "decisions.md", "rules.md")
 PROJECT_FILES = ("project_facts.md", "decision_log.md", "open_threads.md", "known_debt.md")
+#: What the test suite needs beside the wheel, by its name in the ``dev`` extra.
+TEST_REQUIREMENTS = ("pytest", "pytest-xdist", "pyyaml")
 DEV_EXTRA = re.compile(r"""extra\s*==\s*["']dev["']""")
 
 
@@ -126,7 +130,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     runtime = [entry for entry in declared if "extra ==" not in entry]
     if runtime:
         sys.exit(f"the wheel declares runtime dependencies: {runtime}")
-    run([python, "-m", "pip", "install", "--quiet", dev_requirement(declared, "pytest")], env)
     foreign = run(
         [python, "-c", "import importlib.util as u; raise SystemExit(0 if u.find_spec('oacp') is None else 1)"],
         env,
@@ -200,8 +203,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sys.stderr.write(live.stderr)
                 sys.exit(f"{verb} on the live home exited {live.returncode}; 0 or 1 are its only outcomes")
 
+    # Not before this line: with a test dependency importable, the checks above could not
+    # catch a runtime import the wheel fails to declare.
+    run([python, "-m", "pip", "install", "--quiet", *(dev_requirement(declared, name) for name in TEST_REQUIREMENTS)], env)
     tests = run(
-        [python, "-m", "pytest", "-q", "tests"],
+        [python, "-m", "pytest", "-q", "-n", "auto", "-rs", "tests"],
         {**env, "AGENT_MEMORY_TEST_INSTALLED": "1"},
         cwd=ROOT,
         check=False,

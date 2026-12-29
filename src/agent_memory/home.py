@@ -31,6 +31,7 @@ binding for a different home lends nothing; the mismatch is reported.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ DEFAULT_HOME = "~/agent-memory"
 
 SOURCE_FLAG = "flag"
 SOURCE_DEFAULT = "default"
+SOURCE_ENV_PREFIX = "env:"
 
 
 class HomeError(Exception):
@@ -82,13 +84,49 @@ def resolve_home(
     for name in (ENV_HOME, ENV_COMPAT_HOME):
         value = environ.get(name)
         if value:
-            return HomeResolution(_expand(value), f"env:{name}")
-    start = (Path.cwd() if cwd is None else Path(cwd)).expanduser().absolute()
-    for finder in (find_binding, find_workspace_marker):
-        found = finder(start)
-        if found is not None:
-            return found
-    return HomeResolution(_expand(DEFAULT_HOME), SOURCE_DEFAULT)
+            return HomeResolution(_expand(value), f"{SOURCE_ENV_PREFIX}{name}")
+    found = find_bound_home(Path.cwd() if cwd is None else Path(cwd))
+    return found if found is not None else HomeResolution(_expand(DEFAULT_HOME), SOURCE_DEFAULT)
+
+
+def find_bound_home(start: Path, *, strict: bool = False) -> Optional[HomeResolution]:
+    """The home the nearest binding at or above ``start`` names, else the nearest workspace marker's.
+
+    ``strict`` is :func:`find_workspace_marker`'s.
+    """
+    start = Path(start).expanduser().absolute()
+    return find_binding(start) or find_workspace_marker(start, strict=strict)
+
+
+def resolve_home_to_publish(
+    explicit: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    cwd: Optional[Path] = None,
+) -> HomeResolution:
+    """:func:`resolve_home`, except that an environment variable may not outrank a binding for another home.
+
+    For the verb that connects a home to a remote: a variable left over from another
+    setup would publish that setup's notes. Only ``--home`` settles which one is meant.
+    """
+    resolution = resolve_home(explicit, env=env, cwd=cwd)
+    if not resolution.source.startswith(SOURCE_ENV_PREFIX):
+        return resolution
+    variable = resolution.source[len(SOURCE_ENV_PREFIX) :]
+    try:
+        bound = find_bound_home(Path.cwd() if cwd is None else Path(cwd), strict=True)
+        same = bound is None or _same_path(bound.path, resolution.path)
+    except (HomeError, OSError, ValueError) as exc:
+        raise HomeError(
+            f"${variable} names {resolution.path}, and whether this directory is bound to another home "
+            f"cannot be checked: {exc}; pass --home to say which home to enable"
+        ) from exc
+    if bound is not None and not same:
+        raise HomeError(
+            f"${variable} names {resolution.path}, but {bound.source} binds this directory to {bound.path}; "
+            "pass --home to say which home to enable"
+        )
+    return resolution
 
 
 @dataclass(frozen=True)
@@ -111,23 +149,26 @@ def find_project(home: Path, start: Path) -> ProjectResolution:
     home says nothing about this one, and borrowing its project would list the
     wrong files.
     """
-    start = Path(start).expanduser().absolute()
-    for finder in (find_binding, find_workspace_marker):
-        found = finder(start)
-        if found is None:
-            continue
-        if not _same_path(found.path, home):
-            return ProjectResolution(
-                None, None, f"{found.source} binds this repository to {found.path}, not to {home}; no project taken from it"
-            )
-        if found.project is None:
-            return ProjectResolution(None, None, f"{found.source} names no project")
-        return ProjectResolution(found.project, found.source)
-    return ProjectResolution(None, None)
+    found = find_bound_home(start)
+    if found is None:
+        return ProjectResolution(None, None)
+    if not _same_path(found.path, home):
+        return ProjectResolution(
+            None, None, f"{found.source} binds this repository to {found.path}, not to {home}; no project taken from it"
+        )
+    if found.project is None:
+        return ProjectResolution(None, None, f"{found.source} names no project")
+    return ProjectResolution(found.project, found.source)
 
 
 def _same_path(first: Path, second: Path) -> bool:
-    return os.path.realpath(Path(first).expanduser()) == os.path.realpath(Path(second).expanduser())
+    first, second = Path(first).expanduser(), Path(second).expanduser()
+    try:
+        if os.path.samefile(first, second):  # one directory under two spellings, as on a case-insensitive disk
+            return True
+    except OSError:
+        pass
+    return os.path.realpath(first) == os.path.realpath(second)
 
 
 def find_binding(start: Path) -> Optional[HomeResolution]:
@@ -179,7 +220,7 @@ def load_binding(path: Path) -> HomeResolution:
     return HomeResolution(home_path, f"binding:{path}", project=project)
 
 
-def find_workspace_marker(start: Path) -> Optional[HomeResolution]:
+def find_workspace_marker(start: Path, *, strict: bool = False) -> Optional[HomeResolution]:
     """Find the nearest workspace marker at or above ``start``; ``None`` when there is none.
 
     A marker is any symlink, or a file named ``workspace.json``, whose real
@@ -187,34 +228,43 @@ def find_workspace_marker(start: Path) -> Optional[HomeResolution]:
     is the guard: an editor's ``workspace.json`` in a repo root never sits
     two levels below a ``projects`` directory. The symlink's own name is not
     load-bearing, so a repo can call it whatever it likes.
+
+    A directory that cannot be listed, or a link that cannot be followed for want of
+    access, is passed over; with ``strict`` it is an error, because it may be a marker.
     """
     for directory in _ancestors(start):
-        for candidate in _marker_candidates(directory):
-            found = _home_from_workspace_file(candidate)
+        for candidate in _marker_candidates(directory, strict):
+            found = _home_from_workspace_file(candidate, strict)
             if found is not None:
                 home, project = found
                 return HomeResolution(home, f"marker:{candidate}", project=project)
     return None
 
 
-def _marker_candidates(directory: Path) -> Iterator[Path]:
+def _marker_candidates(directory: Path, strict: bool) -> Iterator[Path]:
     plain = directory / WORKSPACE_FILE
-    if plain.exists():
+    if os.path.lexists(plain):
         yield plain
     try:
         entries = sorted(directory.iterdir())
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise HomeError(f"{directory}: cannot look for a workspace marker: {exc.strerror or exc}") from exc
         return
     for entry in entries:
         if entry.name != WORKSPACE_FILE and entry.is_symlink():
             yield entry
 
 
-def _home_from_workspace_file(path: Path) -> Optional[Tuple[Path, str]]:
+def _home_from_workspace_file(path: Path, strict: bool) -> Optional[Tuple[Path, str]]:
     """``(home, project)`` when ``path`` resolves to ``<home>/projects/<project>/workspace.json``."""
     try:
         resolved = path.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except RuntimeError:  # a symlink loop, before Python 3.13
+        return None
+    except OSError as exc:
+        if strict and exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            raise HomeError(f"{path}: cannot tell whether it is a workspace marker: {exc.strerror or exc}") from exc
         return None
     if resolved.name != WORKSPACE_FILE or not resolved.is_file():
         return None

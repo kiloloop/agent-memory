@@ -884,6 +884,148 @@ def test_force_clone_preserves_the_existing_home_as_a_backup(tmp_path: Path) -> 
     assert any("Moved the existing home aside" in line for line in outcome.lines)
 
 
+def _memory_on(tmp_path: Path, branch: str, default: str) -> Path:
+    """A bare remote whose memory is on ``branch`` while its HEAD names ``default``."""
+    remote, _ = _create_remote(tmp_path)
+    if branch != "main":
+        _git("--git-dir", str(remote), "branch", "-m", "main", branch, cwd=tmp_path)
+    _git("--git-dir", str(remote), "symbolic-ref", "HEAD", f"refs/heads/{default}", cwd=tmp_path)
+    return remote
+
+
+@pytest.mark.parametrize("protocol", ["0", "2"])
+@pytest.mark.parametrize("force", [False, True])
+def test_clone_checks_out_main_when_the_default_branch_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool, protocol: str
+) -> None:
+    remote = _memory_on(tmp_path, "main", "trunk")
+    # Protocol 0 does not say which branch is missing, so git falls back to its own default.
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "master")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "protocol.version")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", protocol)
+    home = tmp_path / "home"
+    if force:
+        _write(home / "old.txt", "keep\n")
+
+    outcome = sync.clone(home, str(remote), force=force)
+
+    assert outcome.ok and outcome.status == "cloned"
+    assert "checked out main" in outcome.lines[-1]
+    assert sync.is_configured(home)
+    assert (home / "org-memory" / "recent.md").read_text(encoding="utf-8") == "seed\n"
+    _write(home / "org-memory" / "new.md", "from the clone\n")
+    assert sync.push(home).status == "pushed"
+    assert _remote_has(remote, "org-memory/new.md")
+
+
+@pytest.mark.parametrize("marker", [True, False])
+def test_clone_leaves_a_default_branch_with_files_alone(tmp_path: Path, marker: bool) -> None:
+    remote, seed = _create_remote(tmp_path)
+    _git("checkout", "--quiet", "-b", "notes", cwd=seed)
+    if not marker:
+        _git("rm", "--quiet", MARKER, cwd=seed)
+    _write(seed / "org-memory" / "new.md", "newer\n")
+    _git("add", "org-memory/new.md", cwd=seed)
+    _git("commit", "--quiet", "-m", "notes", cwd=seed)
+    _git("push", "--quiet", "origin", "notes", cwd=seed)
+    _git("--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/notes", cwd=tmp_path)
+    home = tmp_path / "home"
+
+    assert sync.clone(home, str(remote)).lines == (f"Cloned the memory repository into {home}.",)
+
+    assert _git("branch", "--show-current", cwd=home) == "notes"
+    assert (home / "org-memory" / "new.md").is_file()
+
+
+def test_clone_repair_touches_only_the_clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither another repository's exported variables nor a remote from the user's configuration misleads it."""
+    remote, other = _create_remote(tmp_path)
+    _git("--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/trunk", cwd=tmp_path)
+    _write(other / "org-memory" / "unpushed.md", "unpushed\n")
+    _git("add", "org-memory/unpushed.md", cwd=other)
+    _git("commit", "--quiet", "-m", "unpushed", cwd=other)
+    _write(other / "org-memory" / "staged.md", "staged\n")
+    _git("add", "org-memory/staged.md", cwd=other)
+    before = _git("rev-parse", "main", cwd=other)
+    index = (other / ".git" / "index").read_bytes()
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "remote.backup.url")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "example.invalid/backup.git")
+    home = tmp_path / "home"
+
+    with monkeypatch.context() as patch:
+        patch.setenv("GIT_DIR", str(other / ".git"))
+        patch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+        assert sync.clone(home, str(remote)).ok
+
+    assert sync.is_configured(home)
+    assert _git("rev-parse", "--abbrev-ref", "main@{u}", cwd=home) == "origin/main"
+    assert _git("status", "--porcelain", cwd=home) == ""
+    assert _git("rev-parse", "main", cwd=other) == before
+    assert (other / ".git" / "index").read_bytes() == index
+
+
+@pytest.mark.parametrize("before", ["absent", "empty", "linked", "forced"])
+def test_clone_that_checks_nothing_out_fails_and_leaves_the_home_as_it_was(tmp_path: Path, before: str) -> None:
+    remote = _memory_on(tmp_path, "notes", "trunk")
+    home = tmp_path / "home"
+    if before == "empty":
+        home.mkdir()
+    elif before == "linked":
+        (tmp_path / "target").mkdir()
+        home.symlink_to(tmp_path / "target")
+    elif before == "forced":
+        _write(home / "old.txt", "keep\n")
+
+    with pytest.raises(sync.SyncError, match=r"default branch, trunk, does not exist; .*it has: notes\)"):
+        sync.clone(home, str(remote), force=before == "forced")
+
+    assert home.is_symlink() == (before == "linked")
+    assert home.exists() == (before != "absent")
+    left = sorted(path.name for path in home.iterdir()) if home.exists() else []
+    assert left == (["old.txt"] if before == "forced" else [])
+    assert not list(tmp_path.glob("home.backup-*"))
+
+
+def test_clone_of_an_empty_remote_fails(tmp_path: Path) -> None:
+    remote = tmp_path / "empty.git"
+    _git("init", "--bare", "--quiet", str(remote), cwd=tmp_path)
+
+    with pytest.raises(sync.SyncError, match="the remote has no branches"):
+        sync.clone(tmp_path / "home", str(remote))
+
+
+@pytest.mark.parametrize("arrives", [True, False])
+def test_force_clone_never_reuses_an_older_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrives: bool
+) -> None:
+    class Clock(sync.dt.datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[no-untyped-def,override]
+            return cls(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+    monkeypatch.setattr(sync.dt, "datetime", Clock)
+    remote, _ = _create_remote(tmp_path)
+    if not arrives:
+        remote = tmp_path / "empty.git"
+        _git("init", "--bare", "--quiet", str(remote), cwd=tmp_path)
+    home, older = tmp_path / "home", tmp_path / "home.backup-20260102030405"
+    _write(home / "active.txt", "active\n")
+    _write(older / "older.txt", "older\n")
+
+    if arrives:
+        assert sync.clone(home, str(remote), force=True).ok
+        active = tmp_path / "home.backup-20260102030405-2"
+    else:
+        with pytest.raises(sync.SyncError, match="no branches"):
+            sync.clone(home, str(remote), force=True)
+        active = home
+
+    assert [path.name for path in active.iterdir()] == ["active.txt"]
+    assert [path.name for path in older.iterdir()] == ["older.txt"]
+
+
 def test_force_clone_failure_restores_the_existing_home(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _write(home / "local-only.txt", "keep me\n")

@@ -48,6 +48,8 @@ Changelog = "https://github.com/kiloloop/agent-memory/blob/main/CHANGELOG.md"
 dev = [
   "build>=1.2,<2",
   "pytest>=8,<10",
+  "pytest-xdist>=3.6,<4",
+  "pyyaml>=6,<7",
   "ruff>=0.16,<0.17",
   "twine>=7,<8",
 ]

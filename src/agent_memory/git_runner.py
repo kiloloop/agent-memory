@@ -13,10 +13,11 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Protocol, Sequence
+from typing import Mapping, Optional, Protocol, Sequence
 
-#: Exit codes the default runner synthesizes when git itself did not run.
+#: Exit codes the default runner synthesizes when git did not finish or did not start.
 EXIT_TIMEOUT = 124
+EXIT_NOT_STARTED = 126
 EXIT_NOT_FOUND = 127
 
 
@@ -27,6 +28,9 @@ class GitResult:
     returncode: int
     stdout: str = ""
     stderr: str = ""
+    #: False when git did not run at all; ``stderr`` then says why. The exit code alone cannot
+    #: tell, because git passes on a hook's own 126 or 127.
+    started: bool = True
 
     @property
     def ok(self) -> bool:
@@ -48,8 +52,13 @@ class GitRunner(Protocol):
     def __call__(self, args: Sequence[str], *, cwd: Path, timeout: Optional[float] = None) -> GitResult: ...
 
 
-def run_git(args: Sequence[str], *, cwd: Path, timeout: Optional[float] = None) -> GitResult:
-    """The default runner: a subprocess, output captured, timeouts enforced."""
+def run_git(
+    args: Sequence[str], *, cwd: Path, timeout: Optional[float] = None, env: Optional[Mapping[str, str]] = None
+) -> GitResult:
+    """The default runner: a subprocess, output captured, timeouts enforced; ``env`` replaces the environment.
+
+    A git that cannot be started is a result too, never an exception.
+    """
     command = ["git", *args]
     try:
         completed = subprocess.run(
@@ -60,9 +69,15 @@ def run_git(args: Sequence[str], *, cwd: Path, timeout: Optional[float] = None) 
             errors="surrogateescape",
             check=False,
             timeout=timeout,
+            env=env,
         )
-    except FileNotFoundError:
-        return GitResult(EXIT_NOT_FOUND, "", "git: command not found")
+    except OSError as exc:
+        # subprocess names the working directory in the error when that, not git, is what failed.
+        if exc.filename == str(cwd):
+            return GitResult(EXIT_NOT_STARTED, "", f"git: cannot run in {cwd}: {exc.strerror}", started=False)
+        if isinstance(exc, FileNotFoundError):
+            return GitResult(EXIT_NOT_FOUND, "", "git: command not found", started=False)
+        return GitResult(EXIT_NOT_STARTED, "", f"git: could not be started: {exc.strerror or exc}", started=False)
     except subprocess.TimeoutExpired:
         return GitResult(EXIT_TIMEOUT, "", f"git {' '.join(args)}: timed out after {timeout:g}s")
     return GitResult(completed.returncode, completed.stdout, completed.stderr)

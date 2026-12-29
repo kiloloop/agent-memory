@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import importlib.metadata
+import io
 import os
 import re
 import shutil
@@ -299,3 +301,131 @@ def test_sync_verbs_resolve_the_home_like_status(
     assert main(["enable"]) == 0
     assert (home / layout.MARKER_FILE).is_file()
     assert (home / ".gitignore").read_bytes() == layout.gitignore_text().encode("utf-8")
+
+
+@pytest.fixture
+def two_homes(isolated: Path, git_env: None, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository bound to ``bound``, the working directory, beside another home, ``previous``."""
+    repo = isolated / "repo"
+    repo.mkdir()
+    assert main(["init", "--home", str(isolated / "previous"), "--project", "sample-app"]) == 0
+    assert main(["init", "--home", str(isolated / "bound"), "--project", "api", "--repo", str(repo)]) == 0
+    _git_out("init", "--bare", "--quiet", str(isolated / "remote.git"), cwd=isolated)
+    monkeypatch.chdir(repo)
+    return isolated
+
+
+@pytest.mark.parametrize("variable", [ENV_HOME, ENV_COMPAT_HOME])
+@pytest.mark.parametrize("bound_by", ["binding", "marker", "broken binding"])
+def test_enable_refuses_a_variable_that_outranks_another_binding(
+    two_homes: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, variable: str, bound_by: str
+) -> None:
+    binding = two_homes / "repo" / BINDING_FILE
+    if bound_by == "broken binding":
+        binding.write_text("{", encoding="utf-8")
+    elif bound_by == "marker":
+        binding.unlink()
+        workspace = two_homes / "bound" / "projects" / "api" / "workspace.json"
+        workspace.write_text("{}\n", encoding="utf-8")
+        (two_homes / "repo" / ".workspace").symlink_to(workspace)
+    monkeypatch.setenv(variable, str(two_homes / "previous"))
+    remote = two_homes / "remote.git"
+    capsys.readouterr()
+
+    assert main(["enable", "--remote", str(remote)]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"${variable} names {two_homes / 'previous'}" in captured.err
+    assert "pass --home" in captured.err
+    if bound_by != "broken binding":
+        assert str(two_homes / "bound") in captured.err
+    assert not (two_homes / "previous" / ".git").exists()
+    assert _git_out("for-each-ref", cwd=remote) == ""
+
+
+@pytest.mark.parametrize("chosen", ["flag", "variable"])
+def test_enable_publishes_the_home_named_on_purpose_and_prints_it(
+    two_homes: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, chosen: str
+) -> None:
+    home = two_homes / ("previous" if chosen == "flag" else "bound")
+    monkeypatch.setenv(ENV_HOME, str(home))
+    capsys.readouterr()
+
+    flag = ["--home", str(home)] if chosen == "flag" else []
+    assert main(["enable", *flag, "--remote", str(two_homes / "remote.git")]) == 0
+
+    source = "flag" if chosen == "flag" else f"env:{ENV_HOME}"
+    assert capsys.readouterr().out.splitlines()[0] == f"home: {home} ({source})"
+    assert "projects/" in _git_out("ls-tree", "-r", "--name-only", "main", cwd=two_homes / "remote.git")
+
+
+def test_enable_reports_a_home_the_terminal_cannot_encode(isolated: Path, git_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="ascii"))
+
+    assert main(["enable", "--home", str(isolated / "m\u00e9moire")]) == 0
+
+    sys.stdout.flush()
+    assert raw.getvalue().startswith(b"home: ") and b"m\\xe9moire (flag)" in raw.getvalue()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a working directory cannot be removed there")
+def test_enable_from_a_deleted_directory_asks_for_the_flag(
+    isolated: Path, git_env: None, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = isolated / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    monkeypatch.setenv(ENV_HOME, str(isolated / "home"))
+
+    assert main(["enable"]) == 2
+
+    assert "pass --home" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file descriptors")
+def test_enable_succeeds_with_stdout_closed(isolated: Path, git_env: None) -> None:
+    code = "import os, sys; os.close(1); sys.stdout = None; from agent_memory.cli import main; sys.exit(main(sys.argv[1:]))"
+    completed = subprocess.run(
+        [sys.executable, "-c", code, "enable", "--home", str(isolated / "home")], stderr=subprocess.PIPE, text=True, check=False
+    )
+    assert (completed.returncode, completed.stderr) == (0, "")
+
+
+@pytest.mark.parametrize("denied", ["listing", "target"])
+def test_enable_refuses_when_a_marker_may_be_hidden(
+    two_homes: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, denied: str
+) -> None:
+    """The refusal is simulated, so the test also runs as root, who is denied nothing."""
+    repo, bound = two_homes / "repo", two_homes / "bound"
+    (repo / BINDING_FILE).unlink()
+    workspace = bound / "projects" / "api" / "workspace.json"
+    workspace.write_text("{}\n", encoding="utf-8")
+    link = repo / "workspace.json"
+    link.symlink_to(workspace)
+    if denied == "listing":
+        link.rename(repo / ".workspace")
+    real_iterdir, real_resolve = Path.iterdir, Path.resolve
+
+    def iterdir(self: Path):  # type: ignore[no-untyped-def]
+        if denied == "listing" and self == repo:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_iterdir(self)
+
+    def resolve(self: Path, strict: bool = False) -> Path:
+        if denied == "target" and self == link:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_resolve(self, strict)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setenv(ENV_HOME, str(two_homes / "previous"))
+    capsys.readouterr()
+
+    assert main(["enable", "--remote", str(two_homes / "remote.git")]) == 2
+
+    assert "cannot be checked" in capsys.readouterr().err
+    assert not (two_homes / "previous" / ".git").exists()
+    assert _git_out("for-each-ref", cwd=two_homes / "remote.git") == ""
